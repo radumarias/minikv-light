@@ -24,7 +24,8 @@ An AI played the user and answered.
 * Everything is in one file in the folder, `minikv.data`. While `compact` works there is a second one, `minikv.data.unfinished`. If `compact` is stopped, the next change takes it away. `compact` needs room for what is left of the store beside the old file. If there isn't enough, it ends with exit code 3 and the old file stays as it was.
 * A write that was stopped before its `ok` is there as a whole or not at all, and that is no damage. The same goes for a group of lines in `load`.
 * `load` checks the whole store when it starts and whenever another command wrote in between, but not again for each line.
-* `compact` keeps the owner and the permissions of the file.
+* `compact` keeps the permissions of the file, and its owner and group if the user who runs it may set them. Otherwise the new file belongs to that user.
+* `minikv.data` is meant to be an ordinary file. If it is a link to one, `compact` puts an ordinary file in place of the link.
 * If whoever reads the output of `scan` or `get` goes away early, as in `scan | head`, the program ends quietly with exit code 0. If the output can't be written for another reason, or an `ok` can't be delivered, it ends with exit code 3.
 * The lock is on the folder itself, so no extra file is needed. If the folder's disk can't lock, as some network disks can't, every command ends with exit code 3.
 * A damaged file is found by a 64-bit sum over all that was written. Not found is a store file that is missing as a whole, or replaced by an older copy of itself: nothing in the folder tells these from a store that is new or just older.
