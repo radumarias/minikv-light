@@ -1,0 +1,13 @@
+[package]
+name = "minikv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+proptest = "1"
+rand = "0.9"
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1

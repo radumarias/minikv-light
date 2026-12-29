@@ -1,0 +1,362 @@
+use super::*;
+use crate::disk::trace::{self, Step};
+use proptest::prelude::*;
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use tempfile::TempDir;
+
+/// The number of the last write, and everything in the store.
+type State = (u64, BTreeMap<Vec<u8>, Vec<u8>>);
+
+#[derive(Clone, Debug)]
+enum Op {
+    Put(Vec<u8>, Vec<u8>),
+    Del(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+enum Task {
+    Write(Vec<Op>),
+    Compact,
+}
+
+/// In memory where possible: these tests make thousands of stores.
+fn temp() -> TempDir {
+    tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir()).unwrap()
+}
+
+fn state(dir: &Path) -> Result<State> {
+    let scan = scan(dir)?;
+    let mut all = BTreeMap::new();
+    scan.each(|k, v| {
+        all.insert(k.to_vec(), v.to_vec());
+        Ok::<_, Trouble>(())
+    })?;
+    Ok((scan.data.map_or(0, |d| d.head.n), all))
+}
+
+fn changes(ops: &[Op]) -> Vec<Change<'_>> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Put(k, v) => Change::Put(k, v),
+            Op::Del(k) => Change::Del(k),
+        })
+        .collect()
+}
+
+fn carry_out(w: &mut Writer, step: &Task) -> Result<u64> {
+    match step {
+        Task::Write(ops) => w.change(&changes(ops)),
+        Task::Compact => w.compact(),
+    }
+}
+
+fn expected(before: &State, step: &Task) -> State {
+    let (mut n, mut all) = before.clone();
+    if let Task::Write(ops) = step {
+        for op in ops {
+            n += 1;
+            match op {
+                Op::Put(k, v) => drop(all.insert(k.clone(), v.clone())),
+                Op::Del(k) => drop(all.remove(k)),
+            }
+        }
+    }
+    (n, all)
+}
+
+fn random_task(rng: &mut StdRng) -> Task {
+    if rng.random_ratio(1, 5) {
+        return Task::Compact;
+    }
+    let ops = (0..rng.random_range(1..4)).map(|_| {
+        let key = vec![rng.random_range(b'a'..b'f')];
+        if rng.random_ratio(1, 4) {
+            return Op::Del(key);
+        }
+        let len = if rng.random_ratio(1, 10) { rng.random_range(0..9000) } else { rng.random_range(0..20) };
+        Op::Put(key, (0..len).map(|_| rng.random()).collect())
+    });
+    Task::Write(ops.collect())
+}
+
+#[test]
+fn power_goes_at_any_moment() {
+    let (mut cut_slots, mut kept, mut lost) = (0, 0, 0);
+    for seed in 0..100 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut dir = temp();
+        for _ in 0..40 {
+            // What is in the folder here is safe: nothing yet, or what the last cut left.
+            let main = dir.path().join(NAME);
+            let main = fs::metadata(&main).ok().map(|m| (m.ino(), fs::read(&main).unwrap()));
+            let folder = fs::metadata(dir.path()).unwrap().ino();
+
+            // The state before, and after each task, with the step at which it was confirmed.
+            let mut states = vec![(0, state(dir.path()).unwrap())];
+            trace::start(None);
+            let mut w = Writer::open(dir.path()).unwrap();
+            for _ in 0..rng.random_range(1..4) {
+                let task = random_task(&mut rng);
+                let after = expected(&states.last().unwrap().1, &task);
+                assert_eq!(carry_out(&mut w, &task).unwrap(), after.0);
+                states.push((trace::steps().len(), after));
+            }
+            let steps = trace::steps();
+            assert_eq!(state(dir.path()).unwrap(), states.last().unwrap().1);
+
+            let cut = rng.random_range(0..=steps.len());
+            let next = temp();
+            image(&mut rng, &steps[..cut], main, folder, next.path());
+            let found = match state(next.path()) {
+                Ok(found) => found,
+                Err(e) => panic!("seed {seed}, cut before {cut}, {steps:?}: {e:?}"),
+            };
+            // The last confirmed state, or the one that was being made.
+            let last = states.iter().rposition(|(step, _)| *step <= cut).unwrap();
+            let coming = states.get(last + 1);
+            let is_coming = coming.is_some_and(|(_, s)| *s == found);
+            assert!(states[last].1 == found || is_coming, "seed {seed}, cut before {cut}: {found:?}");
+            if coming.is_some() {
+                if is_coming {
+                    kept += 1
+                } else {
+                    lost += 1
+                }
+            }
+            cut_slots += Data::open(next.path(), false, |_, _| {}).unwrap().is_some_and(|d| d.cut) as u32;
+            dir = next;
+        }
+    }
+    assert!(cut_slots > 100 && kept > 500 && lost > 500, "{cut_slots} {kept} {lost}");
+}
+
+/// What may be on the disk when the power goes after these steps: of all that wasn't
+/// synced any part may be there. Of 512 bytes the front may be new and the rest old.
+fn image(rng: &mut StdRng, steps: &[(u64, Step)], main: Option<(u64, Vec<u8>)>, folder: u64, to: &Path) {
+    let mut name = main.as_ref().map(|m| m.0);
+    let mut files = BTreeMap::from_iter(main);
+    let mut unfinished = None;
+    for (i, (inode, step)) in steps.iter().enumerate() {
+        let of = if matches!(step, Step::Rename) { folder } else { *inode };
+        let safe = steps[i..].iter().any(|(f, s)| *f == of && matches!(s, Step::Sync));
+        let file = files.entry(*inode).or_default();
+        match step {
+            Step::Create => {
+                file.clear(); // the number may have been that of an older file
+                unfinished = Some(*inode);
+            }
+            Step::SetLen(len) if safe || rng.random() => file.resize(*len as usize, 0),
+            Step::Write(at, bytes) => {
+                for (part, bytes) in bytes.chunks(512).enumerate() {
+                    let len =
+                        if safe || rng.random_ratio(1, 3) { bytes.len() } else { rng.random_range(0..=bytes.len()) };
+                    let at = *at as usize + part * 512;
+                    if len > 0 {
+                        file.resize(file.len().max(at + len), 0);
+                        file[at..at + len].copy_from_slice(&bytes[..len]);
+                    }
+                }
+            }
+            Step::Rename if safe || rng.random() => name = Some(*inode),
+            _ => {}
+        }
+    }
+    if let Some(name) = name {
+        fs::write(to.join(NAME), &files[&name]).unwrap();
+    }
+    if let Some(other) = unfinished.filter(|u| Some(*u) != name) {
+        fs::write(to.join(UNFINISHED), &files[&other]).unwrap();
+    }
+}
+
+#[test]
+fn every_step_may_fail() {
+    let ops = |v: &[u8]| Task::Write(vec![Op::Put(b"a".into(), v.into()), Op::Del(b"b".into())]);
+    for step in [ops(b"2"), Task::Compact] {
+        for fail_at in 0.. {
+            let dir = temp();
+            carry_out(&mut Writer::open(dir.path()).unwrap(), &ops(b"1")).unwrap();
+            let before = state(dir.path()).unwrap();
+            let after = expected(&before, &step);
+
+            trace::start(Some(fail_at));
+            let result = Writer::open(dir.path()).and_then(|mut w| carry_out(&mut w, &step));
+            let steps = trace::steps().len();
+            trace::start(None);
+            let found = state(dir.path()).unwrap();
+            if fail_at >= steps {
+                assert_eq!((result.unwrap(), &found), (after.0, &after));
+                assert!(fail_at >= 4);
+                break;
+            }
+            assert!(found == before || found == after);
+            assert!(result.is_err() || found == after);
+            assert!(!dir.path().join(UNFINISHED).exists());
+
+            let more = ops(b"3");
+            carry_out(&mut Writer::open(dir.path()).unwrap(), &more).unwrap();
+            assert_eq!(state(dir.path()).unwrap(), expected(&found, &more));
+        }
+    }
+}
+
+#[test]
+fn making_a_store_may_fail_at_every_step() {
+    for fail_at in 0.. {
+        let top = temp();
+        let dir = top.path().join("new/store");
+        trace::start(Some(fail_at));
+        let result = Writer::open(&dir);
+        let steps = trace::steps().len();
+        trace::start(None);
+        assert_eq!(state(&dir).unwrap(), (0, BTreeMap::new()));
+        assert_eq!(Writer::open(&dir).unwrap().change(&[Change::Del(b"x")]).unwrap(), 1);
+        if fail_at >= steps {
+            result.unwrap();
+            break;
+        }
+        assert!(result.is_err());
+    }
+}
+
+/// A store with two confirmed writes, and one with a compact before the last write.
+fn small_stores() -> [TempDir; 2] {
+    [false, true].map(|compact| {
+        let dir = temp();
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.change(&[Change::Put(b"milk", b"2")]).unwrap();
+        w.change(&[Change::Put(b"bread", b"1"), Change::Del(b"x"), Change::Put(b"milk", b"3")]).unwrap();
+        if compact {
+            w.compact().unwrap();
+            w.change(&[Change::Put(b"eggs", b"12")]).unwrap();
+        }
+        dir
+    })
+}
+
+fn assert_damaged(dir: &Path, bytes: &[u8], what: &str) {
+    fs::write(dir.join(NAME), bytes).unwrap();
+    assert!(state(dir).is_err(), "not noticed: {what}");
+    assert!(Writer::open(dir).is_err(), "not noticed: {what}");
+    assert!(fs::read(dir.join(NAME)).unwrap() == bytes, "changed: {what}");
+}
+
+#[test]
+fn every_changed_byte_is_noticed() {
+    for dir in small_stores() {
+        let good = fs::read(dir.path().join(NAME)).unwrap();
+        for i in 0..good.len() {
+            let in_use = i >= LOG as usize || i % BLOCK < SLOT + 8;
+            let bits = if in_use { &[1, 2, 4, 8, 16, 32, 64, 128, 255][..] } else { &[1] };
+            for bit in bits {
+                let mut bad = good.clone();
+                bad[i] ^= bit;
+                assert_damaged(dir.path(), &bad, &format!("byte {i} ^ {bit}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn every_cut_and_every_hole_is_noticed() {
+    for dir in small_stores() {
+        let good = fs::read(dir.path().join(NAME)).unwrap();
+        for len in 0..good.len() {
+            if len < 64 || len % 97 == 0 || len > LOG as usize - 64 {
+                assert_damaged(dir.path(), &good[..len], &format!("cut to {len}"));
+            }
+        }
+        for start in (0..good.len()).step_by(16) {
+            for len in [16, 40, 512, 4096] {
+                let mut bad = good.clone();
+                let end = good.len().min(start + len);
+                bad[start..end].fill(0);
+                if bad != good {
+                    assert_damaged(dir.path(), &bad, &format!("zeros from {start} to {end}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_old_part_put_back_is_noticed() {
+    let dir = temp();
+    let path = dir.path().join(NAME);
+    let mut w = Writer::open(dir.path()).unwrap();
+    w.change(&[Change::Put(b"a", b"1")]).unwrap();
+    let old = fs::read(&path).unwrap();
+    w.compact().unwrap();
+    w.change(&[Change::Put(b"a", b"2")]).unwrap();
+    let mut mixed = fs::read(&path).unwrap();
+    let log = LOG as usize;
+    let len = (old.len() - log).min(mixed.len() - log);
+    mixed[log..log + len].copy_from_slice(&old[log..log + len]);
+    assert_damaged(dir.path(), &mixed, "an old log under a new start");
+}
+
+#[test]
+fn a_file_of_the_user_with_our_name_stays() {
+    let dir = temp();
+    let path = dir.path().join(UNFINISHED);
+    fs::write(&path, "my own notes").unwrap();
+    assert!(Writer::open(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"my own notes");
+}
+
+#[test]
+fn compact_leaves_only_what_is_there() {
+    let dir = temp();
+    let mut w = Writer::open(dir.path()).unwrap();
+    for i in 0..200u32 {
+        w.change(&[Change::Put(b"a", &[7; 1000]), Change::Put(&i.to_le_bytes(), b""), Change::Del(&i.to_le_bytes())])
+            .unwrap();
+    }
+    assert_eq!(w.compact().unwrap(), 600);
+    assert_eq!(fs::metadata(dir.path().join(NAME)).unwrap().len(), LOG + (FRONT + 1 + 1000 + SUM) as u64);
+    assert_eq!(state(dir.path()).unwrap(), (600, BTreeMap::from([(b"a".to_vec(), vec![7; 1000])])));
+}
+
+fn any_op() -> impl Strategy<Value = Op> {
+    let key =
+        prop_oneof![4 => prop::collection::vec(0u8..4, 1..3), 1 => prop::collection::vec(any::<u8>(), 1..=MAX_KEY)];
+    let value = prop::collection::vec(any::<u8>(), 0..50);
+    prop_oneof![3 => (key.clone(), value).prop_map(|(k, v)| Op::Put(k, v)), 1 => key.prop_map(Op::Del)]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..Default::default() })]
+
+    /// Two writers take turns, and the store always holds what a plain map holds.
+    #[test]
+    fn like_a_map(steps in prop::collection::vec(
+        (any::<bool>(), prop_oneof![
+            6 => prop::collection::vec(any_op(), 1..6).prop_map(Task::Write),
+            1 => Just(Task::Compact),
+        ]), 1..15))
+    {
+        let dir = temp();
+        let mut writers = [Writer::open(dir.path()).unwrap(), Writer::open(dir.path()).unwrap()];
+        let mut model = State::default();
+        for (second, step) in steps {
+            model = expected(&model, &step);
+            prop_assert_eq!(carry_out(&mut writers[second as usize], &step).unwrap(), model.0);
+            prop_assert_eq!(&state(dir.path()).unwrap(), &model);
+        }
+        for (key, value) in &model.1 {
+            let found = get(dir.path(), key).unwrap();
+            prop_assert_eq!(found.as_ref(), Some(value));
+        }
+    }
+}
+
+/// Another one may have been killed after its `compact` gave the new file its name,
+/// but before that was safe. So a writer makes it safe before it says `ok`.
+#[test]
+fn a_writer_makes_the_name_safe() {
+    let [dir, _] = small_stores();
+    trace::start(None);
+    Writer::open(dir.path()).unwrap().change(&[Change::Del(b"a")]).unwrap();
+    let folder = fs::metadata(dir.path()).unwrap().ino();
+    assert!(trace::steps().iter().any(|(inode, step)| *inode == folder && matches!(step, Step::Sync)));
+}
