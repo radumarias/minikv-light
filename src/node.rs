@@ -123,7 +123,7 @@ pub fn run(dir: &Path, me: usize, list: &str) -> Result<()> {
                 Event::Link(node, up) => raft.link(node, up),
                 Event::Open(connection, replies) => drop(clients.insert(connection, replies)),
                 Event::Closed(connection) => drop(clients.remove(&connection)),
-                Event::Request(connection, line, request) => raft.request(now(), (connection, line), request)?,
+                Event::Request(connection, line, request) => raft.request(now(), (connection, line), request),
                 Event::Trouble(trouble) => return Err(trouble),
             }
             count += 1;

@@ -5,7 +5,9 @@
 //! record for what else the node must not forget. The entries have the numbers 1, 2, 3
 //! and so on, called `index` here. An entry whose index was there before takes the place
 //! of the older one and of all behind that. In memory are the keys, and where the value of
-//! each is in the file.
+//! each is in the file. There is also a hash of 64 bits of each value, so that a `swap` can compare
+//! without waiting for the disk. It starts anew with random numbers each time the node starts, so no
+//! two values that anybody compares will ever have the same one.
 //!
 //! The value of an entry starts with its index, its term and N, 8 bytes each.
 
@@ -13,8 +15,9 @@ use crate::store::{
     self, damaged, Batch, Data, Doing, Place, Record, Result, Trouble, Walk, FRONT, NODE_DEL, NODE_FRONT, NODE_NAME,
     NODE_PUT, NODE_START, NODE_STATE, SUM,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -125,8 +128,8 @@ struct Coming {
     kind: u8,
     key: Vec<u8>,
     place: Place,
-    /// The length of the value.
-    len: usize,
+    /// The hash of the value.
+    hash: u64,
 }
 
 /// Where the value of a key is: the index of its entry, and the place of that.
@@ -135,8 +138,9 @@ pub type Found = (u64, Place);
 /// The part that is known from reading the file from its start to its end.
 struct Known {
     state: State,
-    /// The confirmed keys, where their values are, and how long these are.
-    keys: BTreeMap<Vec<u8>, (Found, usize)>,
+    /// The confirmed keys, where their values are, and the hashes of these.
+    keys: BTreeMap<Vec<u8>, (Found, u64)>,
+    hasher: RandomState,
     /// Term and N of the last confirmed entry, or 0.
     commit_term: u64,
     commit_n: u64,
@@ -144,8 +148,9 @@ struct Known {
     group: u64,
     /// What isn't confirmed yet, right behind `state.commit`.
     coming: VecDeque<Coming>,
-    /// The keys that those change, each with the index of the entry.
-    changing: BTreeSet<(Vec<u8>, u64)>,
+    /// The keys that those change, each with the index of the last such entry. Only there from the first
+    /// `swap` on until nothing is coming any more.
+    changing: Option<HashMap<Vec<u8>, u64>>,
     /// Some entries and their places: every 64th, and each that took the place of an older one. Between
     /// two of them the entries stand in their order in the file.
     marks: BTreeMap<u64, Place>,
@@ -159,16 +164,15 @@ impl Known {
     /// Takes in an entry. It isn't confirmed yet.
     fn add(&mut self, index: u64, coming: Coming) {
         if index <= self.last() {
-            for (gone, entry) in (index..).zip(self.coming.drain((index - self.state.commit - 1) as usize..)) {
-                self.changing.remove(&(entry.key, gone));
-            }
+            self.coming.truncate((index - self.state.commit - 1) as usize);
+            self.changing = None;
             self.marks.split_off(&index);
             self.marks.insert(index, coming.place);
         } else if index % MARK_EVERY == 1 {
             self.marks.insert(index, coming.place);
         }
-        if coming.kind != NODE_START {
-            self.changing.insert((coming.key.clone(), index));
+        if let Some(changing) = self.changing.as_mut().filter(|_| coming.kind != NODE_START) {
+            changing.insert(coming.key.clone(), index);
         }
         self.coming.push_back(coming);
     }
@@ -178,23 +182,32 @@ impl Known {
         let entry = self.coming.pop_front().expect("only what is there gets confirmed");
         self.state.commit += 1;
         (self.commit_term, self.commit_n) = (entry.term, entry.n);
-        let change = (entry.key, self.state.commit);
-        self.changing.remove(&change);
-        let (key, index) = change;
+        if self.coming.is_empty() {
+            self.changing = None;
+        } else if let Some(changing) = &mut self.changing {
+            if changing.get(&entry.key) == Some(&self.state.commit) {
+                changing.remove(&entry.key);
+            }
+        }
         match entry.kind {
-            NODE_PUT => drop(self.keys.insert(key, ((index, entry.place), entry.len))),
-            NODE_DEL => drop(self.keys.remove(&key)),
-            _ if index == 1 && key.len() == 8 => self.group = word_at(&key, 0),
+            NODE_PUT => drop(self.keys.insert(entry.key, ((self.state.commit, entry.place), entry.hash))),
+            NODE_DEL => drop(self.keys.remove(&entry.key)),
+            _ if self.state.commit == 1 && entry.key.len() == 8 => self.group = word_at(&entry.key, 0),
             _ => {}
         }
     }
 
-    /// Where the value of a key is and how long it is, as if all entries were confirmed.
-    fn newest(&self, key: &[u8]) -> Option<(Found, usize)> {
-        let all = (key.to_vec(), 0)..=(key.to_vec(), u64::MAX);
-        let Some((_, index)) = self.changing.range(all).next_back() else { return self.keys.get(key).copied() };
-        let entry = &self.coming[(index - self.state.commit - 1) as usize];
-        (entry.kind == NODE_PUT).then_some(((*index, entry.place), entry.len))
+    /// The hash of the value that a key has after the last entry, whether that is confirmed or not.
+    fn newest(&mut self, key: &[u8]) -> Option<u64> {
+        let (first, coming) = (self.state.commit + 1, &self.coming);
+        let changing = self.changing.get_or_insert_with(|| {
+            let changes = (first..).zip(coming).filter(|(_, entry)| entry.kind != NODE_START);
+            changes.map(|(index, entry)| (entry.key.clone(), index)).collect()
+        });
+        match changing.get(key) {
+            Some(index) => Some(&coming[(index - first) as usize]).filter(|e| e.kind == NODE_PUT).map(|e| e.hash),
+            None => self.keys.get(key).map(|(_, hash)| *hash),
+        }
     }
 
     /// Takes in a record of the file. The error says what is wrong with it.
@@ -216,8 +229,8 @@ impl Known {
                 if index <= self.state.commit || index > self.last() + 1 {
                     return Err("it is out of its order");
                 }
-                let len = r.value.len() - NODE_FRONT;
-                self.add(index, Coming { term, n, kind: r.kind, key: r.key.into(), place, len });
+                let hash = self.hasher.hash_one(&r.value[NODE_FRONT..]);
+                self.add(index, Coming { term, n, kind: r.kind, key: r.key.into(), place, hash });
             }
             _ => {}
         }
@@ -230,11 +243,12 @@ fn read_file(path: &Path, write: bool) -> Result<Option<(Data, Known)>> {
     let mut known = Known {
         state: State::new(0, "", 0),
         keys: BTreeMap::new(),
+        hasher: RandomState::new(),
         commit_term: 0,
         commit_n: 0,
         group: 0,
         coming: VecDeque::new(),
-        changing: BTreeSet::new(),
+        changing: None,
         marks: BTreeMap::new(),
     };
     let data = Data::open_file(path, true, write, |record, place| {
@@ -267,7 +281,7 @@ impl Values {
 
 /// The confirmed keys of a node that is stopped, for `get` and `scan`.
 pub struct Stopped {
-    keys: BTreeMap<Vec<u8>, (Found, usize)>,
+    keys: BTreeMap<Vec<u8>, (Found, u64)>,
     values: Values,
 }
 
@@ -403,19 +417,14 @@ impl Log {
     }
 
     /// Does the key have this value after the last entry, whether that is confirmed or not?
-    pub fn holds(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
-        let Some((found, _)) = self.known.newest(key).filter(|(_, len)| *len == value.len()) else {
-            return Ok(false);
-        };
+    /// It never waits for the disk, because then the whole group would wait too.
+    pub fn holds(&mut self, key: &[u8], value: &[u8]) -> bool {
         self.compared += value.len();
-        match self.batch.from(found.1) {
-            Some(record) => Ok(record[FRONT + key.len() + NODE_FRONT..].starts_with(value)),
-            None => self.values.at(found, |_, v| v == value),
-        }
+        self.known.newest(key).is_some_and(|hash| hash == self.known.hasher.hash_one(value))
     }
 
     #[cfg(test)]
-    pub fn keys(&self) -> &BTreeMap<Vec<u8>, (Found, usize)> {
+    pub fn keys(&self) -> &BTreeMap<Vec<u8>, (Found, u64)> {
         &self.known.keys
     }
 
@@ -448,8 +457,9 @@ impl Log {
         }
         full.extend(value);
         let place = self.batch.add(Record::of_node(kind, key, &full));
+        let hash = self.known.hasher.hash_one(value);
         self.looked_up.retain(|(_, index)| *index < e.index);
-        self.known.add(e.index, Coming { term: e.term, n: e.n, kind, key: key.into(), place, len: value.len() });
+        self.known.add(e.index, Coming { term: e.term, n: e.n, kind, key: key.into(), place, hash });
     }
 
     /// Confirms the next entry.

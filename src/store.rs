@@ -413,12 +413,6 @@ impl Batch {
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
-
-    /// What comes from this place on, if that is already in the batch and not in the file.
-    pub fn from(&self, place: Place) -> Option<&[u8]> {
-        let start = self.place.at - self.bytes.len() as u64;
-        place.at.checked_sub(start).map(|at| &self.bytes[at as usize..])
-    }
 }
 
 impl Data {

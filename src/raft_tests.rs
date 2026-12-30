@@ -198,7 +198,7 @@ impl World {
                 Come::Link(to, up) => raft.link(to, up),
                 Come::NewWay(from) => raft.new_way(from),
                 Come::Message(from, group, message) => raft.message(now, from, group, message).unwrap(),
-                Come::Request(origin, request) => raft.request(now, origin, request).unwrap(),
+                Come::Request(origin, request) => raft.request(now, origin, request),
             }
         }
         let out = raft.finish(now).unwrap();
@@ -850,7 +850,7 @@ fn no_waits_until_it_is_sure() {
     let before = raft.clock;
     let swap = |old: &str, new: &str| Request::Swap(b"a".into(), old.into(), new.into());
     for (line, request) in [swap("y", "z"), swap("x", "y"), swap("x", "z"), swap("y", "z")].into_iter().enumerate() {
-        raft.request(now, (1, line as u64), request).unwrap();
+        raft.request(now, (1, line as u64), request);
     }
     let answers = |raft: &mut Raft, at, index| {
         raft.message(now, 1, 0, Message::Appended { term: 2, at, fits: true, index }).unwrap();
@@ -892,7 +892,7 @@ fn retry_comes_only_when_it_is_decided() {
     for (way, request) in (0..3).flat_map(|way| [(way, put.clone()), (way, swap.clone())]) {
         let (_dir, mut raft) = alone(&[]);
         raft.message(0, 1, 0, beat(1)).unwrap();
-        raft.request(0, (1, 1), request).unwrap();
+        raft.request(0, (1, 1), request);
         assert_eq!(retries(&mut raft, 0), 0);
         // Somebody wants to be the next leader, or the connection breaks.
         match way {
