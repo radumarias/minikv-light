@@ -179,6 +179,11 @@ pub struct Record<'a> {
 impl<'a> Record<'a> {
     const EACH: Record<'static> = Record { kind: EACH, key: &[], value: &[], end: NEVER };
 
+    /// `end` may be `NEVER`.
+    pub fn put(key: &'a [u8], value: &'a [u8], end: u64) -> Self {
+        Record { kind: if end == NEVER { PUT } else { PUT_UNTIL }, key, value, end }
+    }
+
     fn commit(old_slot: &'a [u8; SLOT]) -> Self {
         Record { kind: COMMIT, key: &[], value: old_slot, end: NEVER }
     }
@@ -846,7 +851,7 @@ impl Writer {
             disk::sync(&data.file).doing("write", &self.path)?;
         } else if end > too_big.max(self.try_again_at) {
             let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, records.clone(), now, write);
-            let new = New { n: data.head.n + count, old: Some(&data.file), unnoticed: true, base: None };
+            let new = New { n: data.head.n + count, old: Some(&data.file), unnoticed: true, ..New::default() };
             match self.replace(folder, new, fill) {
                 Ok(()) => return Ok(data.head.n + count),
                 Err(_) if data.is_at(&self.path).unwrap_or(false) => {
@@ -913,7 +918,7 @@ impl Writer {
     /// Finishes what another one may have left half done when it was stopped.
     fn settle(&self, folder: &File) -> Result<()> {
         // It may have stopped between giving a new file its name and making that safe.
-        disk::sync_dir(folder).doing("write to", &self.dir)?;
+        disk::sync_all(folder).doing("write to", &self.dir)?;
         self.remove_left_over(UNFINISHED);
         self.remove_left_over(REPAIRING);
         Ok(())
@@ -934,7 +939,7 @@ impl Writer {
         }
         let file = self.make(UNFINISHED, new, fill)?;
         self.put_in_place(&file, UNFINISHED)?;
-        disk::sync_dir(folder).doing("write to", &self.dir)
+        disk::sync_all(folder).doing("write to", &self.dir)
     }
 
     /// Makes a data file with this name, or nothing.
@@ -971,6 +976,11 @@ impl Writer {
         let mut sum = crc::START;
         let mut at = 0;
         let mut bytes = vec![0; LOG as usize];
+        bytes[..new.mark.len()].copy_from_slice(new.mark);
+        if !new.mark.is_empty() {
+            disk::write_at(file, new.mark, 0).doing("write", path)?;
+            disk::sync(file).doing("write", path)?;
+        }
         fill(&mut |record| {
             encode(&mut bytes, &mut sum, record);
             if bytes.len() >= 1 << 20 {
@@ -985,7 +995,7 @@ impl Writer {
         let mut start = [0; BASE + SLOT];
         start[..SLOT].copy_from_slice(&head.bytes());
         start[BASE..].copy_from_slice(&new.base.unwrap_or(head).bytes());
-        for slot in 0..2 {
+        for slot in [1, 0] {
             disk::write_at(file, &start, slot * BLOCK as u64).doing("write", path)?;
             disk::sync(file).doing("write", path)?;
         }
@@ -1004,6 +1014,8 @@ struct New<'a> {
     unnoticed: bool,
     /// Its base, if there are single writes in it already.
     base: Option<Head>,
+    /// Stands at the start of the file until all of it is there, less than a slot. It is on the disk first.
+    mark: &'a [u8],
 }
 
 /// Is this a new data file that was left over after a stop?
@@ -1027,7 +1039,7 @@ impl<F: FnOnce(&mut dyn FnMut(Record) -> Result<()>) -> Result<()>> Fill for F {
 fn sync_folders_above(dir: &Path) -> Result<()> {
     let full = dir.canonicalize().doing("open", dir)?;
     for folder in full.ancestors().skip(1) {
-        match File::open(folder).and_then(|f| disk::sync_dir(&f)) {
+        match File::open(folder).and_then(|f| disk::sync_all(&f)) {
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1039,8 +1051,11 @@ fn sync_folders_above(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[path = "backup.rs"]
+mod backup;
 #[path = "repair.rs"]
 mod repair;
+pub use backup::backup;
 pub use repair::repair;
 
 #[cfg(test)]

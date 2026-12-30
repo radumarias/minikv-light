@@ -808,3 +808,29 @@ fn nobody_hears_different_things() {
     check(&ops, start);
     assert_eq!(g.all_hold_the_same().lines().count(), 4);
 }
+
+/// Each node that is stopped gives an ordinary store with what it knows.
+#[test]
+fn a_backup_from_a_node() {
+    let mut g = Group::started(3);
+    let path = g.top.path().join("copy");
+    let backup = ["backup", path.to_str().unwrap()];
+    assert_eq!(g.local(0, &backup).status.code(), Some(3)); // it runs
+    assert!(!path.exists());
+    for line in ["put b 1", "put a 1", "del b", "put a 2", "put c x y ttl 1000", "put d 1 ttl 1"] {
+        assert!(g.ask_all(&[0, 1, 2], line).starts_with("ok "));
+    }
+    let n: u64 = g.ask_all(&[0, 1, 2], "put e ")[3..].parse().unwrap();
+    assert_eq!(g.all_hold_the_same(), "a\t2\nc\tx y\ne\t\n");
+    for i in 0..3 {
+        let out = g.local(i, &backup);
+        assert_eq!((out.status.code(), out.stdout), (Some(0), format!("ok {n}\n").into_bytes()));
+        let there =
+            |args: &[&str]| String::from_utf8(program().arg(&path).args(args).output().unwrap().stdout).unwrap();
+        assert_eq!(there(&["scan"]), "a\t2\nc\tx y\ne\t\n");
+        assert_eq!(there(&["put", "f", "1"]), format!("ok {}\n", n + 1));
+        assert_eq!(there(&["repair"]), format!("ok {}\n", n + 1));
+        assert!(!path.join("minikv.node").exists());
+        fs::remove_dir_all(&path).unwrap();
+    }
+}

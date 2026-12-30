@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
 const USAGE: &str = "\
-usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch | repair
+usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch | repair | backup FOLDER
 or: minikv <dir> node ID ADDR,ADDR,...";
 
 /// The longest line for `load` that can be right, without its line break.
@@ -89,6 +89,10 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
         [b"scan"] => scan(dir)?,
         [b"compact"] => {
             let n = Writer::open(dir)?.compact()?;
+            say_ok(n..=n)?;
+        }
+        [b"backup", folder] if !folder.is_empty() => {
+            let n = store::backup(dir, Path::new(std::ffi::OsStr::from_bytes(folder)))?;
             say_ok(n..=n)?;
         }
         [b"load"] => load(dir)?,

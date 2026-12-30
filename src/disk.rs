@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::Path;
 
 /// Makes a file that mustn't be there yet.
@@ -24,6 +24,17 @@ pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
         return Err(io::Error::from_raw_os_error(5)); // input/output error
     }
     file.read_at(buf, at)
+}
+
+/// Makes a folder that mustn't be there yet. Only this user may look into it.
+pub fn create_dir(path: &Path) -> io::Result<File> {
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    let folder = File::open(path);
+    #[cfg(test)]
+    let folder = folder.and_then(|f| trace::step(&f, trace::Step::Create(trace::name(path))).map(|()| f));
+    folder.inspect_err(|_| {
+        let _ = fs::remove_dir(path);
+    })
 }
 
 pub fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
@@ -48,11 +59,11 @@ pub fn sync(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
-/// The same for the names in a folder.
-pub fn sync_dir(dir: &File) -> io::Result<()> {
+/// The same for the names in a folder, or for a file with its rights.
+pub fn sync_all(file: &File) -> io::Result<()> {
     #[cfg(test)]
-    trace::step(dir, trace::Step::Sync)?;
-    dir.sync_all()
+    trace::step(file, trace::Step::Sync)?;
+    file.sync_all()
 }
 
 /// Gives `file`, which is at `from`, the name `to`.

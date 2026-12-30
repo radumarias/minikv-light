@@ -407,6 +407,8 @@ impl Values {
 
 /// The confirmed keys of a node that is stopped, for `get` and `scan`.
 pub struct Stopped {
+    /// The number of the last write.
+    pub n: u64,
     keys: BTreeMap<Vec<u8>, Kept>,
     values: Values,
 }
@@ -426,7 +428,8 @@ impl Stopped {
         let now = clock::now().max(known.commit_time);
         known.keys.retain(|_, kept| kept.end > now);
         // What is confirmed is never written over, so the lock isn't needed any more.
-        Ok(Stopped { keys: known.keys, values: Values { file: Arc::new(data.file), path: Arc::new(path) } })
+        let n = known.commit_n;
+        Ok(Stopped { n, keys: known.keys, values: Values { file: Arc::new(data.file), path: Arc::new(path) } })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -439,6 +442,17 @@ impl Stopped {
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         self.keys.values().try_for_each(|kept| self.values.at(kept.found, &mut each)?)
+    }
+
+    /// Calls `each` with every key as a record for an ordinary store, in the order in which they were written.
+    pub fn records(&self, each: &mut dyn FnMut(Record) -> Result<()>) -> Result<()> {
+        let mut all: Vec<&Kept> = self.keys.values().collect();
+        all.sort_unstable_by_key(|kept| kept.found.0);
+        all.into_iter().try_for_each(|kept| self.values.at(kept.found, |k, v| each(Record::put(k, v, kept.end)))?)
+    }
+
+    pub fn file(&self) -> &File {
+        &self.values.file
     }
 }
 
@@ -500,7 +514,7 @@ impl Log {
             }
         }
         // Whoever made the file may have been stopped before its name was safe.
-        crate::disk::sync_dir(&dir_lock).doing("write to", dir)?;
+        crate::disk::sync_all(&dir_lock).doing("write to", dir)?;
         let (mut data, known) = read_file(&path, true)?.ok_or_else(|| gone(&path))?;
         let State { me: old_me, list: old_list, .. } = &known.state;
         if (*old_me as usize, &old_list[..]) != (me, list) {

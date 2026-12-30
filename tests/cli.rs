@@ -82,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 35] = [
+    let wrong: [&[&str]; 38] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -117,6 +117,9 @@ fn typed_wrong() {
         &["compact", "a"],
         &["batch", "a"],
         &["repair", "a"],
+        &["backup"],
+        &["backup", ""],
+        &["backup", "a", "b"],
         &["nonsense"],
     ];
     for args in wrong {
@@ -908,4 +911,106 @@ fn repair_while_a_load_waits() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
     says(&run(&dir, &["scan"]), 0, "a\tfirst\nc\tthird\n");
+}
+
+#[test]
+fn a_backup() {
+    let (top, dir) = store();
+    for i in 1..=10 {
+        says(&run(&dir, &["put", &format!("k{i}"), &format!("value{i}")]), 0, format!("ok {i}\n"));
+    }
+    let bytes = fs::read(dir.join(DATA)).unwrap();
+    fs::write(dir.join("minikv.data.damaged-1"), "old").unwrap();
+    let copy = top.path().join("monday");
+    let arg = copy.to_str().unwrap();
+    says(&run(&dir, &["backup", arg]), 0, "ok 10\n");
+    says(&run(&copy, &["get", "k3"]), 0, "value3\n");
+    assert_eq!(run(&copy, &["scan"]).stdout, run(&dir, &["scan"]).stdout);
+    assert_eq!(fs::read_dir(&copy).unwrap().count(), 1);
+    says(&run(&copy, &["swap", "k3", "value3", "x"]), 0, "ok 11\n");
+    says(&run(&dir, &["get", "k3"]), 0, "value3\n");
+    assert!(fs::read(dir.join(DATA)).unwrap() == bytes);
+
+    // Never over something else, and nothing without a store.
+    let before = fs::read(copy.join(DATA)).unwrap();
+    for there in [arg, dir.to_str().unwrap(), dir.join(DATA).to_str().unwrap(), "/", ".", ".."] {
+        says(&run(&dir, &["backup", there]), 3, "");
+    }
+    assert!(fs::read(copy.join(DATA)).unwrap() == before);
+    let missing = top.path().join("not/mounted");
+    says(&run(&dir, &["backup", missing.to_str().unwrap()]), 3, "");
+    let new = top.path().join("new");
+    says(&run(&top.path().join("nothing"), &["backup", new.to_str().unwrap()]), 3, "");
+    says(&run(top.path(), &["backup", new.to_str().unwrap()]), 3, "");
+    damage(&dir, "value7");
+    says(&run(&dir, &["backup", new.to_str().unwrap()]), 3, "");
+    assert_eq!(fs::read_dir(top.path()).unwrap().count(), 2);
+
+    // Other ways to write the place.
+    let here = |to: &str| minikv(&copy).args(["backup", to]).current_dir(top.path()).output().unwrap();
+    says(&here("tuesday"), 0, "ok 11\n");
+    says(&here("./wednesday/"), 0, "ok 11\n");
+    says(&here("monday/inside"), 0, "ok 11\n");
+    says(&run(&top.path().join("wednesday"), &["get", "k3"]), 0, "x\n");
+    assert_eq!(fs::read_dir(top.path()).unwrap().count(), 4);
+}
+
+/// Each batch writes all keys anew. A copy that is made meanwhile has one of them, whole. Some
+/// backups are killed, and then there is no copy, or a whole one.
+#[test]
+fn backups_while_others_write() {
+    let (top, dir) = store();
+    let lines =
+        |round: u64| -> String { (0..2000).map(|i| format!("put k{i:04} {round} {}\n", "v".repeat(500))).collect() };
+    says(&batch(&dir, lines(1).as_bytes()), 0, "ok 2000\n");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let (mut whole, mut none, mut last) = (0, 0, 0);
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let mut round = 1;
+            while !done.load(relaxed) {
+                round += 1;
+                says(&batch(&dir, lines(round).as_bytes()), 0, format!("ok {}\n", 2000 * round));
+            }
+            round
+        });
+        for i in 0..60u64 {
+            let to = top.path().join("copy");
+            let mut child = minikv(&dir);
+            let mut child = child.arg("backup").arg(&to).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            if i % 3 > 0 {
+                std::thread::sleep(Duration::from_micros(i * 1009 % 25_000));
+                child.kill().unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            if !to.exists() {
+                if out.status.code() == Some(3) {
+                    // The last one was killed when its copy was whole, but hadn't got its name yet.
+                    let left = top.path().join("copy.unfinished");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("in the way")
+                            && run(&left, &["scan"]).status.success()
+                    );
+                    fs::remove_dir_all(left).unwrap();
+                    continue;
+                }
+                assert!(out.stdout.is_empty() && out.status.code().is_none());
+                none += 1;
+                continue;
+            }
+            let n: u64 = String::from_utf8(run(&to, &["batch"]).stdout).unwrap()[3..].trim().parse().unwrap();
+            assert!(n.is_multiple_of(2000) && n >= last);
+            assert!(out.stdout.is_empty() || out.stdout == format!("ok {n}\n").as_bytes());
+            let expected =
+                lines(n / 2000).replace("put ", "").replace(&format!(" {} ", n / 2000), &format!("\t{} ", n / 2000));
+            assert!(run(&to, &["scan"]).stdout == expected.as_bytes());
+            fs::remove_dir_all(&to).unwrap();
+            (whole, last) = (whole + 1, n);
+        }
+        done.store(true, relaxed);
+        let round = writer.join().unwrap();
+        assert!(round > 3 && whole >= 20 && none > 5, "{round} {whole} {none}");
+        says(&run(&dir, &["del", "x"]), 0, format!("ok {}\n", 2000 * round + 1));
+    });
 }

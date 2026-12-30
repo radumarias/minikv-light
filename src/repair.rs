@@ -29,6 +29,12 @@ pub fn repair(dir: &Path) -> Result<(u64, Option<String>)> {
         // What is wrong is found out once more below, also if the file just can't be read.
         Err(_) => {}
     }
+    if backup::is_unfinished(&w.path) {
+        return Err(damaged(
+            &w.path,
+            "it is an unfinished copy by `backup`. The store that it was made from has all of it",
+        ));
+    }
     let old = File::open(&w.path).doing("open", &w.path)?;
     let left = left_of(&old, &w.path)?;
     let n = left.last.n;
@@ -46,7 +52,7 @@ pub fn repair(dir: &Path) -> Result<(u64, Option<String>)> {
             write(Record::commit(&left.base.bytes()))
         }
     };
-    let new = New { n, old: Some(&old), unnoticed: false, base: Some(left.base) };
+    let new = New { n, old: Some(&old), base: Some(left.base), ..New::default() };
     let new = w.make(REPAIRING, new, fill)?;
     let put_away = w.put_away(&folder, &old).inspect_err(|_| w.remove_left_over(REPAIRING))?;
     if let Err(e) = w.put_in_place(&new, REPAIRING) {
@@ -54,7 +60,7 @@ pub fn repair(dir: &Path) -> Result<(u64, Option<String>)> {
         return Err(e);
     }
     let unsure = |e: Trouble| Trouble(format!("{}. The store is repaired now, or damaged as before", e.0));
-    disk::sync_dir(&folder).doing("write to", dir).map_err(unsure)?;
+    disk::sync_all(&folder).doing("write to", dir).map_err(unsure)?;
     Ok((n, Some(format!("{}. The damaged file is {} now", left.lost, put_away.damaged.display()))))
 }
 
@@ -217,7 +223,7 @@ impl Writer {
                 disk::rename(&file, &path, &new).doing("rename", &path)?;
                 put_away.unfinished = Some((path, new));
             }
-            disk::sync_dir(folder).doing("write to", &self.dir)
+            disk::sync_all(folder).doing("write to", &self.dir)
         };
         if let Err(e) = others() {
             put_away.undo();

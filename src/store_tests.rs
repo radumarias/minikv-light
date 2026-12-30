@@ -629,3 +629,6 @@ fn rights_for_single_people_stay() {
 
 #[path = "repair_tests.rs"]
 mod repairing;
+
+#[path = "backup_tests.rs"]
+mod copying;
