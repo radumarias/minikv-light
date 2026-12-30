@@ -497,7 +497,8 @@ fn output_that_fails() {
     assert_eq!(code(&["scan"]), Some(3));
     assert_eq!(code(&["swap", "a", "2", "3"]), Some(3));
     // Nobody may take a `no` for an `ok`, also if the output is closed.
-    let mut child = minikv(&dir).args(["swap", "a", "2", "3"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child =
+        minikv(&dir).args(["swap", "a", "2", "3"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     drop(child.stdout.take());
     assert_ne!(child.wait().unwrap().code(), Some(0));
     says(&run(&dir, &["get", "a"]), 0, "1\n");
