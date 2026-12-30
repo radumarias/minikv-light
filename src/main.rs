@@ -280,7 +280,7 @@ fn batch(dir: &Path) -> Result<(), Stop> {
 }
 
 /// The last line may have a line break or not.
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
     let text = (!text.is_empty()).then(|| text.strip_suffix(b"\n").unwrap_or(text));
     text.into_iter().flat_map(|t| t.split(|b| *b == b'\n'))
 }

@@ -87,7 +87,7 @@ fn random_task(rng: &mut StdRng) -> Task {
 
 #[test]
 fn power_goes_at_any_moment() {
-    let (mut cut_slots, mut kept, mut lost) = (0, 0, 0);
+    let (mut cut_slots, mut kept, mut lost, mut tidied) = (0, 0, 0, 0);
     for seed in 0..100 {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut dir = temp();
@@ -104,7 +104,10 @@ fn power_goes_at_any_moment() {
             for _ in 0..rng.random_range(1..4) {
                 let task = random_task(&mut rng);
                 let after = expected(&states.last().unwrap().1, &task);
+                let step = trace::steps().len();
                 assert_eq!(carry_out(&mut w, &task).unwrap(), after.0);
+                let renamed = trace::steps()[step..].iter().any(|(_, s)| matches!(s, Step::Rename));
+                tidied += (renamed && matches!(task, Task::Write(_))) as u32;
                 states.push((trace::steps().len(), after));
             }
             let steps = trace::steps();
@@ -134,6 +137,7 @@ fn power_goes_at_any_moment() {
         }
     }
     assert!(cut_slots > 100 && kept > 500 && lost > 500, "{cut_slots} {kept} {lost}");
+    assert!(tidied > 500, "{tidied}");
 }
 
 /// What may be on the disk when the power goes after these steps: of all that wasn't
@@ -442,4 +446,110 @@ fn no_change_writes_nothing_but_is_safe() {
     let file = fs::metadata(dir.path().join(NAME)).unwrap().ino();
     assert!(matches!(trace::steps()[..], [(inode, Step::Sync)] if inode == file));
     assert!(fs::read(dir.path().join(NAME)).unwrap() == before);
+}
+
+/// The log may be as big as this after a write.
+fn limit(dir: &Path) -> u64 {
+    let all = state(dir).unwrap().1;
+    let live: u64 = all.iter().map(|(k, v)| (FRONT + k.len() + END + v.len() + SUM) as u64).sum();
+    let commit = (FRONT + SLOT + SUM) as u64;
+    LOG + TIMES * live + SPARE + commit
+}
+
+fn len(dir: &Path) -> u64 {
+    fs::metadata(dir.join(NAME)).unwrap().len()
+}
+
+#[test]
+fn the_file_stays_small() {
+    for seed in 0..50 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dir = temp();
+        let mut now = 1_800_000_000_000;
+        clock::SET.set(Some(now));
+        let mut writers = [Writer::open(dir.path()).unwrap(), Writer::open(dir.path()).unwrap()];
+        let mut n = 0;
+        for _ in 0..100 {
+            now += rng.random_range(0..2000);
+            clock::SET.set(Some(now));
+            let ops: Vec<_> = (0..rng.random_range(1..20))
+                .map(|_| {
+                    n += 1;
+                    let value = vec![1; rng.random_range(0..200)];
+                    match rng.random_range(0..4) {
+                        0 => Op::Put(vec![rng.random_range(0..5)], value),
+                        1 => Op::Del(vec![rng.random_range(0..5)]),
+                        // Always another key. They all end, so there are never many.
+                        _ => Op::PutFor(u64::to_le_bytes(n).into(), value, rng.random_range(1..5)),
+                    }
+                })
+                .collect();
+            let w = &mut writers[rng.random_range(0..2)];
+            assert_eq!(w.change(changes(&ops)).unwrap(), n);
+            assert!(len(dir.path()) <= limit(dir.path()), "seed {seed}: {}, {}", len(dir.path()), limit(dir.path()));
+        }
+    }
+}
+
+/// A store in which the next write will tidy up.
+fn big_store() -> (TempDir, State) {
+    let dir = temp();
+    let mut w = Writer::open(dir.path()).unwrap();
+    w.try_again_at = u64::MAX;
+    for i in 0..20 {
+        w.change([Change::Put(b"a", &[i; 100]), Change::PutFor(b"b", &[i; 100], 9999)]).unwrap();
+    }
+    w.change([Change::Put(b"c", b"3")]).unwrap();
+    assert!(len(dir.path()) > LOG + 4000);
+    let state = state(dir.path()).unwrap();
+    (dir, state)
+}
+
+#[test]
+fn a_write_works_also_if_tidying_fails() {
+    let ops = [Op::Put(b"a".into(), b"1".into()), Op::Del(b"c".into()), Op::PutFor(b"d".into(), b"4".into(), 9999)];
+    let mut fell_back = 0;
+    for fail_at in 0.. {
+        let (dir, before) = big_store();
+        let task = Task::Write(ops.to_vec());
+        let after = expected(&before, &task);
+        let mut w = Writer::open(dir.path()).unwrap();
+        trace::start(Some(fail_at));
+        let result = carry_out(&mut w, &task);
+        let steps = trace::steps();
+        trace::start(None);
+        assert_eq!(state(dir.path()).unwrap(), after);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        if fail_at >= steps.len() {
+            assert_eq!(result.unwrap(), after.0);
+            assert!(len(dir.path()) < LOG + 200);
+            break;
+        }
+        // Only when the new file has its name already, it's too late for another way.
+        let renamed = steps[..fail_at].iter().any(|(_, s)| matches!(s, Step::Rename));
+        assert_eq!(result.is_err(), renamed);
+        if !renamed {
+            fell_back += 1;
+            assert!(len(dir.path()) > LOG + 4000);
+        }
+        // The same writer goes on, and another one makes the file small.
+        assert_eq!(w.change([Change::Del(b"x")]).unwrap(), after.0 + 1);
+        assert_eq!(Writer::open(dir.path()).unwrap().change([Change::Del(b"x")]).unwrap(), after.0 + 2);
+        assert_eq!(state(dir.path()).unwrap(), (after.0 + 2, after.1));
+        assert!(len(dir.path()) < LOG + 400);
+    }
+    assert!(fell_back >= 5);
+}
+
+#[test]
+fn damage_found_while_tidying_is_told() {
+    let (dir, _) = big_store();
+    let mut w = Writer::open(dir.path()).unwrap();
+    let path = dir.path().join(NAME);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[LOG as usize + 50] ^= 1;
+    fs::write(&path, &bytes).unwrap(); // the same file, and its first part is as it was
+    assert!(w.change([Change::Put(b"a", b"1")]).is_err());
+    assert!(fs::read(&path).unwrap() == bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

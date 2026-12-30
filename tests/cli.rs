@@ -579,3 +579,106 @@ fn nobody_finds_half_a_batch() {
     }
     assert!(there >= 20 && not_there > 0, "{there} {not_there}");
 }
+
+/// How big the folder gets while `work` is done.
+fn biggest(dir: &Path, work: impl FnOnce()) -> u64 {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let files = fs::read_dir(dir).into_iter().flatten().flatten();
+                most = files.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>().max(most);
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            most
+        });
+        work();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        watch.join().unwrap()
+    })
+}
+
+fn size(dir: &Path) -> u64 {
+    fs::metadata(dir.join(DATA)).unwrap().len()
+}
+
+/// The same 1 MB again and again, in all four ways.
+#[test]
+fn the_folder_stays_small() {
+    let lines = |round: usize| -> String {
+        (0..1000).map(|i| format!("put k{i:03} {round:04}{}\n", "v".repeat(990))).collect()
+    };
+    let (_top, dir) = store();
+    let most = biggest(&dir, || {
+        let all: String = (0..40).map(lines).collect();
+        says(&load(&dir, all.as_bytes()), 0, oks(1..=40_000));
+        says(&batch(&dir, all.as_bytes()), 0, "ok 80000\n");
+        for round in 40..60 {
+            assert!(batch(&dir, lines(round).as_bytes()).status.success());
+        }
+    });
+    assert!((1_000_000..6_000_000).contains(&most), "{most}");
+    let scan = lines(59).replace("put ", "").replace(' ', "\t");
+    assert_eq!(run(&dir, &["scan"]).stdout, scan.as_bytes());
+
+    // Commands of their own, and at last all is taken away.
+    let most = biggest(&dir, || {
+        for i in 0..100u64 {
+            says(&run(&dir, &["put", "k", &"v".repeat(100_000)]), 0, format!("ok {}\n", 100_001 + i));
+        }
+        let dels: String = (0..1000).map(|i| format!("del k{i:03}\n")).collect();
+        assert!(load(&dir, dels.as_bytes()).status.success());
+        says(&run(&dir, &["del", "k"]), 0, "ok 101101\n");
+    });
+    assert!(most < 6_000_000, "{most}");
+    assert!(size(&dir) < 1_200_000, "{}", size(&dir));
+    says(&run(&dir, &["scan"]), 0, "");
+}
+
+/// Everything ends in a store that is only read. Reading changes nothing, the next write does.
+#[test]
+fn ended_keys_take_no_room_after_the_next_write() {
+    let (_top, dir) = store();
+    let lines: String = (0..3000).map(|i| format!("put k{i} {} ttl 1\n", "v".repeat(1000))).collect();
+    assert!(batch(&dir, lines.as_bytes()).status.success());
+    std::thread::sleep(Duration::from_millis(1100));
+    let before = fs::read(dir.join(DATA)).unwrap();
+    says(&run(&dir, &["scan"]), 0, "");
+    says(&run(&dir, &["get", "k1"]), 1, "");
+    assert!(before.len() > 3_000_000 && fs::read(dir.join(DATA)).unwrap() == before);
+    says(&run(&dir, &["put", "a", "1"]), 0, "ok 3001\n");
+    assert!(size(&dir) < 9000);
+}
+
+/// Where the file can't be replaced without anybody noticing, it stays, and writes work.
+#[test]
+fn writes_that_cant_tidy() {
+    let (_top, dir) = store();
+    let value = "v".repeat(100_000);
+    let write = || {
+        for _ in 0..15 {
+            let out = run(&dir, &["put", "a", &value]);
+            assert_eq!((out.status.code(), out.stderr.len()), (Some(0), 0));
+        }
+    };
+    run(&dir, &["put", "b", "1"]);
+    fs::write(dir.join("minikv.data.unfinished"), "my own notes").unwrap();
+    write();
+    assert!(size(&dir) > 1_500_000);
+    assert_eq!(fs::read(dir.join("minikv.data.unfinished")).unwrap(), b"my own notes");
+    fs::remove_file(dir.join("minikv.data.unfinished")).unwrap();
+
+    fs::rename(dir.join(DATA), dir.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", dir.join(DATA)).unwrap();
+    write();
+    assert!(size(&dir) > 3_000_000);
+    assert!(fs::symlink_metadata(dir.join(DATA)).unwrap().is_symlink());
+
+    // Now nothing is in the way.
+    fs::rename(dir.join("elsewhere"), dir.join(DATA)).unwrap();
+    write();
+    assert!(size(&dir) < 1_500_000);
+    says(&run(&dir, &["get", "a"]), 0, value + "\n");
+    says(&run(&dir, &["get", "b"]), 0, "1\n");
+}
