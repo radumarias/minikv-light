@@ -92,8 +92,9 @@ impl Source {
 
 /// An empty folder at this path, locked. If there is one already, it may only be that of a `backup` that was stopped.
 fn new_folder(path: &Path) -> Result<File> {
-    let in_the_way =
-        || Trouble(format!("{} is in the way, and it holds something else than an unfinished copy", path.display()));
+    let in_the_way = || {
+        Trouble(format!("{} is in the way. It holds something else than an unfinished copy, maybe a whole one that only didn't get its name. Rename or delete it", path.display()))
+    };
     let made = disk::create_dir(path);
     let is_old = made.as_ref().is_err_and(|e| e.kind() == ErrorKind::AlreadyExists);
     if is_old && !fs::symlink_metadata(path).doing("look at", path)?.is_dir() {
@@ -122,16 +123,23 @@ fn new_folder(path: &Path) -> Result<File> {
 }
 
 /// Is it a data file that `backup` hasn't finished?
-pub(super) fn is_unfinished(path: &Path) -> bool {
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let mut start = Vec::new();
-    let read = File::open(path).and_then(|f| f.take(MARK.len() as u64 + 1).read_to_end(&mut start));
+fn is_unfinished(path: &Path) -> bool {
     // As long as the mark isn't safe, there is nothing else in the file.
-    let ours = start.starts_with(MARK)
-        || start.len() <= MARK.len() && start.iter().zip(MARK).all(|(b, m)| [0, *m].contains(b));
-    read.is_ok() && ours
+    let ours = |start: &[u8]| start.len() <= MARK.len() && start.iter().zip(MARK).all(|(b, m)| [0, *m].contains(b));
+    is_marked(path) || start_of(path).is_some_and(|start| ours(&start))
+}
+
+/// The same, and it surely isn't anything else.
+pub(super) fn is_marked(path: &Path) -> bool {
+    start_of(path).is_some_and(|start| start.starts_with(MARK))
+}
+
+/// Its first bytes, if it is a file that can be read.
+fn start_of(path: &Path) -> Option<Vec<u8>> {
+    let mut start = Vec::new();
+    fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    File::open(path).and_then(|f| f.take(MARK.len() as u64 + 1).read_to_end(&mut start)).ok()?;
+    Some(start)
 }
 
 /// Gives a copy the owner, the group and the rights of the old one, as far as that goes, and never lets

@@ -29,7 +29,7 @@ pub fn repair(dir: &Path) -> Result<(u64, Option<String>)> {
         // What is wrong is found out once more below, also if the file just can't be read.
         Err(_) => {}
     }
-    if backup::is_unfinished(&w.path) {
+    if backup::is_marked(&w.path) {
         return Err(damaged(
             &w.path,
             "it is an unfinished copy by `backup`. The store that it was made from has all of it",

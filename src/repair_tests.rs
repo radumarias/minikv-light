@@ -187,6 +187,9 @@ fn it_says_what_is_lost() {
     message(&s.good[..BLOCK], 0);
     check(&s, &s.good[..BLOCK / 2], None, "");
     check(&s, b"", None, "");
+    assert!(repair(s.dir.path()).unwrap_err().0.contains("no moment can be brought back"));
+    fs::write(s.dir.path().join(NAME), b"an unfinished copy by minikv and more").unwrap();
+    assert!(repair(s.dir.path()).unwrap_err().0.contains("an unfinished copy by `backup`"));
 }
 
 #[test]
