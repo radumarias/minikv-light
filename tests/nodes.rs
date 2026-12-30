@@ -217,6 +217,14 @@ fn lines_and_answers() {
         ("\0minikv", "error"),
         ("put a ttl 5", "ok 6"),
         ("get a", "value ttl 5"),
+        ("swap a ttl 5", "no"), // from `ttl` to `5`
+        ("swap a", "error"),
+        ("swap a x", "error"),
+        ("swap  x y", "error"),
+        ("swap a\tx y", "error"),
+        (&format!("swap {long_key}k x y"), "error"),
+        (&format!("swap a {long}v y"), "error"),
+        (&format!("swap a x {long}v"), "error"),
         (&format!("put {long_key} {long}"), "ok 7"),
         (&format!("put {long_key}k 1"), "error"),
         (&format!("get {long_key}k"), "error"),
@@ -249,6 +257,163 @@ fn lines_and_answers() {
     let key: Vec<u8> = bytes.iter().copied().filter(|b| *b != b' ').collect();
     let out = g.connect(2).all(&[b"put ", &key[..], b" ", &bytes, b"\nget ", &key, b"\n"].concat());
     assert!(out.ends_with(&[b"\nvalue ", &bytes[..], b"\n"].concat()));
+}
+
+#[test]
+fn lines_with_swap() {
+    let g = Group::started(3);
+    let key = "k".repeat(1024);
+    let (long, other) = ("v".repeat(1_000_000), "w".repeat(1_000_000));
+    let lines = [
+        ("swap seat free anna", "no"),
+        ("swap seat  anna", "no"),
+        ("put seat free", "ok"),
+        ("swap seat free anna", "ok"),
+        ("swap seat free ben", "no"),
+        ("get seat", "value anna"),
+        ("swap seat anna anna", "ok"),
+        ("swap seat anna  two words ttl 5", "ok"),
+        ("get seat", "value  two words ttl 5"),
+        ("swap seat  two words ttl 5 x", "no"), // from nothing to `two words ttl 5 x`
+        ("put seat a", "ok"),
+        ("swap seat a ", "ok"),
+        ("get seat", "value "),
+        ("swap seat  b", "ok"),
+        ("get seat", "value b"),
+        ("del seat", "ok"),
+        ("swap seat b c", "no"),
+        ("get seat", "none"),
+        (&format!("put {key} {long}"), "ok"),
+        (&format!("swap {key} {long} {other}"), "ok"),
+        (&format!("swap {key} {long} {other}"), "no"),
+        (&format!("swap {key} {other} x"), "ok"),
+        (&format!("get {key}"), "value x"),
+        (&format!("del {key}"), "ok"),
+    ];
+    let mut n = 0;
+    for i in 0..3 {
+        let mut c = g.connect(i);
+        for (line, answer) in lines {
+            n += (answer == "ok") as u32; // `no` has no number
+            let answer = if answer == "ok" { format!("ok {n}") } else { answer.into() };
+            assert_eq!(c.ask(line).unwrap(), answer, "{line:.99}");
+        }
+    }
+    let all: String = lines.iter().map(|(line, _)| format!("{line}\n")).collect();
+    for i in 0..3 {
+        let out = String::from_utf8(g.connect(i).all(all.as_bytes())).unwrap();
+        let found: Vec<_> = out.lines().map(|l| if l.starts_with("ok ") { "ok" } else { l }).collect();
+        assert_eq!(found, lines.map(|l| l.1));
+    }
+}
+
+/// The user's example, again and again, while the nodes die one after the other.
+#[test]
+fn only_one_swap_wins() {
+    let mut g = Group::started(3);
+    let mut heard = 0;
+    for round in 0..12 {
+        assert!(g.ask_all(&[0, 1, 2], "put seat free").starts_with("ok "));
+        let ready = std::sync::Barrier::new(11);
+        let addresses = g.addresses.clone();
+        let answers: Vec<String> = std::thread::scope(|s| {
+            let clients: Vec<_> = (0..10usize)
+                .map(|i| {
+                    let (ready, address) = (&ready, &addresses[i % 3]);
+                    s.spawn(move || {
+                        let client = Client::connect(address);
+                        ready.wait();
+                        client.and_then(|mut c| c.ask(&format!("swap seat free client{i}"))).unwrap_or_default()
+                    })
+                })
+                .collect();
+            ready.wait();
+            if round % 2 == 1 {
+                std::thread::sleep(Duration::from_micros(round * 200));
+                g.kill(round as usize / 2 % 3);
+            }
+            clients.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        // Those who don't know ask again.
+        let there: Vec<_> = (0..3).filter(|i| g.nodes[*i].is_some()).collect();
+        let mut winners = Vec::new();
+        for (i, first) in answers.iter().enumerate() {
+            let mut answer = first.clone();
+            if answer == "retry" || answer.is_empty() {
+                answer = g.ask_all(&there, &format!("swap seat free client{i}"));
+            }
+            match answer.split_once(' ') {
+                Some(("ok", _)) => winners.push(format!("value client{i}")),
+                _ => assert_eq!(answer, "no"),
+            }
+        }
+        let seat = g.ask_all(&there, "get seat");
+        assert!(seat.starts_with("value client"), "{seat}");
+        assert!(winners.is_empty() || winners == [seat.clone()], "{winners:?}");
+        heard += winners.len();
+        (0..3).filter(|i| !there.contains(i)).for_each(|i| g.start(i));
+        (0..3).for_each(|i| assert_eq!(g.ask_all(&[i], "get seat"), seat));
+    }
+    assert!(heard > 6);
+}
+
+/// Clients count with `get` and `swap`, and no step gets lost, whatever happens to the nodes.
+#[test]
+fn counting_with_swap() {
+    let mut g = Group::started(3);
+    g.ask_all(&[0], "put count 0:nobody");
+    let stop = AtomicBool::new(false);
+    let addresses = g.addresses.clone();
+    let (steps, unknown): (u64, u64) = std::thread::scope(|s| {
+        let clients: Vec<_> = (0..8usize)
+            .map(|c| {
+                let (stop, addresses) = (&stop, &addresses);
+                s.spawn(move || {
+                    let (mut steps, mut unknown) = (0, 0);
+                    let mut asked = 0;
+                    let mut ask = |line: &str| loop {
+                        asked += 1;
+                        let answer = Client::connect(&addresses[(c + asked) % 3]).and_then(|mut c| {
+                            c.0.get_ref().set_read_timeout(Some(Duration::from_secs(2)))?;
+                            c.ask(line)
+                        });
+                        match answer {
+                            Ok(answer) if answer != "retry" => return Some(answer),
+                            _ if line.starts_with("swap") => return None,
+                            _ => std::thread::sleep(Duration::from_millis(5)),
+                        }
+                    };
+                    for i in 0.. {
+                        if stop.load(SeqCst) {
+                            break;
+                        }
+                        let now = ask("get count").unwrap();
+                        let now = now.strip_prefix("value ").unwrap();
+                        let count: u64 = now.split(':').next().unwrap().parse().unwrap();
+                        let next = format!("{}:{c}-{i}", count + 1);
+                        match ask(&format!("swap count {now} {next}")) {
+                            Some(answer) if answer.starts_with("ok ") => steps += 1,
+                            Some(answer) => assert_eq!(answer, "no"),
+                            None => unknown += 1, // it may be there or not
+                        }
+                    }
+                    (steps, unknown)
+                })
+            })
+            .collect();
+        for round in 0..4 {
+            std::thread::sleep(Duration::from_millis(300));
+            g.kill(round % 3);
+            std::thread::sleep(Duration::from_millis(1500));
+            g.start(round % 3);
+            g.ask_all(&[round % 3], "get count");
+        }
+        stop.store(true, SeqCst);
+        clients.into_iter().map(|c| c.join().unwrap()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    });
+    let count = g.ask_all(&[0], "get count");
+    let count: u64 = count.strip_prefix("value ").and_then(|c| c.split(':').next()).unwrap().parse().unwrap();
+    assert!(steps > 100 && (steps..=steps + unknown).contains(&count), "{steps} {unknown} {count}");
 }
 
 #[test]
@@ -327,7 +492,7 @@ fn the_folder_of_a_node() {
         assert_eq!(out.status.code() == Some(3), !out.stderr.is_empty());
         out.status.code().unwrap()
     };
-    let writes = [&["put", "a", "1"][..], &["del", "a"], &["load"], &["batch"], &["compact"]];
+    let writes = [&["put", "a", "1"][..], &["del", "a"], &["load"], &["batch"], &["compact"], &["swap", "a", "1", "2"]];
     assert_eq!(g.ask_all(&[0], "put a 1"), "ok 1");
     assert_eq!(g.ask_all(&[0], "put apple 1"), "ok 2");
     for args in writes.into_iter().chain([&["get", "a"][..], &["scan"]]) {

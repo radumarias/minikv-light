@@ -198,7 +198,7 @@ impl World {
                 Come::Link(to, up) => raft.link(to, up),
                 Come::NewWay(from) => raft.new_way(from),
                 Come::Message(from, group, message) => raft.message(now, from, group, message).unwrap(),
-                Come::Request(origin, request) => raft.request(now, origin, request),
+                Come::Request(origin, request) => raft.request(now, origin, request).unwrap(),
             }
         }
         let out = raft.finish(now).unwrap();
@@ -237,6 +237,7 @@ impl World {
                         Answer::Ok(n) => Answer::Ok(n),
                         Answer::Value(found) => Answer::Value(Some(values.at(found, |_, v| v.to_vec()).unwrap())),
                         Answer::Nothing => Answer::Nothing,
+                        Answer::No => Answer::No,
                         Answer::Retry => Answer::Retry,
                     };
                     self.ops[op].end = Some((node.busy, answer));
@@ -263,12 +264,20 @@ impl World {
         let (node, connection) = (self.random_node(), self.rng.random());
         for _ in 0..*[1, 1, 1, 2, 5].choose(&mut self.rng).unwrap() {
             let key = vec![self.rng.random_range(b'a'..b'd')];
-            let request = match self.rng.random_range(0..10) {
+            let len = if self.rng.random_ratio(1, 50) { 400_000 } else { 0 };
+            let value = [format!("{}.", self.ops.len()).as_bytes(), &vec![b'v'; len]].concat();
+            let request = match self.rng.random_range(0..13) {
                 0..=4 => Request::Get(key),
                 5 => Request::Del(key),
+                6..=9 => Request::Put(key, value),
                 _ => {
-                    let len = if self.rng.random_ratio(1, 50) { 400_000 } else { 0 };
-                    Request::Put(key, [format!("{}.", self.ops.len()).as_bytes(), &vec![b'v'; len]].concat())
+                    // Often from the value that somebody has just written or wants to write.
+                    let puts = self.ops.iter().rev().filter_map(|op| match &op.request {
+                        Request::Put(k, v) | Request::Swap(k, _, v) if *k == key => Some(v),
+                        _ => None,
+                    });
+                    let old = puts.take(5).collect::<Vec<_>>().choose(&mut self.rng).map_or(vec![], |v| v.to_vec());
+                    Request::Swap(key, old, value)
                 }
             };
             self.ask(node, connection, request);
@@ -380,6 +389,7 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
     for (i, (n, request)) in log.iter().enumerate() {
         assert_eq!(*n, i as u64 + 1);
         if let Request::Put(_, value) = request {
+            // Also of a `swap` nothing but the new value is in the log.
             assert!(places.insert(value, i + 1).is_none(), "written twice");
         }
     }
@@ -387,10 +397,18 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
     type Steps<'a> = Vec<(usize, Option<&'a Vec<u8>>)>;
     let mut history: HashMap<&[u8], Steps> = HashMap::new();
     for (i, (_, request)) in log.iter().enumerate() {
-        let (Request::Put(key, _) | Request::Del(key) | Request::Get(key)) = request;
+        let (Request::Put(key, _) | Request::Swap(key, ..) | Request::Del(key) | Request::Get(key)) = request;
         let value = if let Request::Put(_, value) = request { Some(value) } else { None };
         history.entry(key).or_insert_with(|| vec![(0, None)]).push((i + 1, value));
     }
+
+    // The first place after so many writes at which the key holds what is asked for.
+    let none = vec![(0, None)];
+    let first = |key: &[u8], after: usize, fits: &dyn Fn(Option<&Vec<u8>>) -> bool| {
+        let steps = history.get(key).unwrap_or(&none);
+        let ends = steps.iter().skip(1).map(|s| s.0).chain([usize::MAX]);
+        steps.iter().zip(ends).find(|(s, end)| fits(s.1) && *end > after).map(|(s, _)| after.max(s.0))
+    };
 
     let mut done: Vec<(Time, usize)> = Vec::new(); // when it ended, and its place
     let mut last_of: HashMap<u64, usize> = HashMap::new();
@@ -398,15 +416,20 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
         let after = done.iter().filter(|(end, _)| *end < op.start).map(|(_, place)| *place).max().unwrap_or(0);
         let after = after.max(last_of.get(&op.connection).copied().unwrap_or(0));
         let place = match (&op.request, &op.end) {
-            (Request::Put(_, value), end) => {
+            (Request::Swap(key, old, _), Some((_, Answer::No))) => first(key, after, &|v| v != Some(old))
+                .unwrap_or_else(|| panic!("the old value was there all the time: {op:?}")),
+            (Request::Put(_, value) | Request::Swap(_, _, value), end) => {
                 let place = places.get(value).copied();
                 if let Some((_, Answer::Ok(n))) = end {
                     assert_eq!(place, Some(*n as usize), "a confirmed write is gone: {op:?}");
                 }
-                match place {
-                    Some(place) => place,
-                    None => continue,
+                let Some(place) = place else { continue };
+                if let Request::Swap(key, old, _) = &op.request {
+                    let before = first(key, place - 1, &|_| true);
+                    let right = first(key, place - 1, &|v| v == Some(old));
+                    assert!(right == before, "it had another value: {op:?}");
                 }
+                place
             }
             (Request::Del(key), Some((_, Answer::Ok(n)))) => {
                 assert!(matches!(&log[*n as usize - 1].1, Request::Del(k) if k == key));
@@ -414,12 +437,7 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
             }
             (Request::Get(key), Some((_, answer @ (Answer::Value(_) | Answer::Nothing)))) => {
                 let found = if let Answer::Value(value) = answer { value.as_ref() } else { None };
-                let none = vec![(0, None)];
-                let steps = history.get(&key[..]).unwrap_or(&none);
-                let ends = steps.iter().skip(1).map(|s| s.0).chain([usize::MAX]);
-                let fits = steps.iter().zip(ends).find(|(s, end)| s.1 == found && *end > after);
-                let ((start, _), _) = fits.unwrap_or_else(|| panic!("an old value came back: {op:?}"));
-                after.max(*start)
+                first(key, after, &|v| v == found).unwrap_or_else(|| panic!("an old value came back: {op:?}"))
             }
             _ => continue,
         };
@@ -433,7 +451,7 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
 }
 
 fn wild_times(seeds: std::ops::Range<u64>) {
-    let (mut real, mut wiped, mut longest) = (0, 0, 0);
+    let (mut real, mut wiped, mut longest, mut won, mut no) = (0, 0, 0, 0, 0);
     for seed in seeds {
         let nodes = [3, 5, 3, 2, 3, 4, 7, 1][seed as usize % 8];
         let mut w = World::new(seed, nodes);
@@ -465,9 +483,15 @@ fn wild_times(seeds: std::ops::Range<u64>) {
         longest = longest.max(w.time_to_answer(&some));
         w.check();
         real += w.ops.iter().filter(|op| op.end.as_ref().is_some_and(|e| e.1 != Answer::Retry)).count();
+        let swaps = w.ops.iter().filter(|op| matches!(op.request, Request::Swap(..))).filter_map(|op| op.end.as_ref());
+        for (_, answer) in swaps {
+            won += matches!(answer, Answer::Ok(_)) as u32;
+            no += matches!(answer, Answer::No) as u32;
+        }
         wiped += w.told.iter().filter(|t| t.1.contains("took part before. It gets")).count();
     }
     assert!(real > 3000 && wiped > 0, "{real} {wiped}");
+    assert!(won > 300 && no > 300, "{won} {no}");
     assert!(longest < 6 * SECOND, "{longest}");
 }
 
@@ -672,6 +696,9 @@ fn an_old_leader_tells_nothing_old() {
     for seed in 0..40 {
         let mut w = good_group(seed, 3);
         let old = leader(&w);
+        let first = b"first".to_vec();
+        w.ask(old, 1, Request::Put(b"a".into(), first.clone()));
+        w.run_until(w.now + SECOND);
         let new: Vec<_> = w.all().filter(|i| *i != old).collect();
         for i in &new {
             for (a, b) in [(old, *i), (*i, old)] {
@@ -691,6 +718,9 @@ fn an_old_leader_tells_nothing_old() {
         let start = w.now;
         while w.now < start + 3 * SECOND {
             w.ask(old, 1, Request::Get(b"a".into()));
+            // As long as the others haven't written, this would be the right value.
+            w.ask(old, 1, Request::Swap(b"a".into(), first.clone(), format!("{}.", w.ops.len()).into()));
+            w.ask(old, 1, Request::Swap(b"a".into(), b"never".into(), b"x".into()));
             for i in &new {
                 let put = Request::Put(b"a".into(), format!("{}.", w.ops.len()).into());
                 w.ask(*i, 2 + *i as u64, put);
@@ -763,6 +793,84 @@ fn old_entries_count_only_with_a_new_one() {
     }
 }
 
+/// Many want the same at the same moment, everywhere, and the leader goes away in the middle of it.
+#[test]
+fn only_one_wins() {
+    let (mut heard, mut lost) = (0, 0);
+    for seed in 0..100 {
+        let mut w = good_group(seed, 3);
+        w.ask(0, 1, Request::Put(b"seat".into(), b"free".into()));
+        w.run_until(w.now + SECOND);
+        let old = leader(&w);
+        let from = w.ops.len();
+        for i in 0..30 {
+            w.ask(i % 3, 100 + i as u64, Request::Swap(b"seat".into(), b"free".into(), format!("client {i}").into()));
+            let wait = w.rng.random_range(0..300);
+            w.run_until(w.now + wait);
+        }
+        let wait = w.rng.random_range(0..6000);
+        w.run_until(w.now + wait);
+        w.stop(old);
+        let others: Vec<_> = w.all().filter(|i| *i != old).collect();
+        // Whoever hears nothing for sure asks again, until it does. The new value is the same each time.
+        let mut names: Vec<_> = (0..30).filter(|i| !matches!(w.ops[from + i].end, Some((_, Answer::Ok(_))))).collect();
+        let mut winners: Vec<_> = (0..30).filter(|i| !names.contains(i)).collect();
+        w.time_to_answer(&others);
+        while let Some(i) = names.pop() {
+            let name: Vec<u8> = format!("client {i}").into();
+            let op = w.ask(others[i % 2], 200 + i as u64, Request::Swap(b"seat".into(), b"free".into(), name));
+            w.run_until(w.now + SECOND);
+            match w.ops[op].end.as_ref().unwrap().1 {
+                Answer::Ok(_) => winners.push(i),
+                Answer::No => {}
+                _ => panic!("the others are well"),
+            }
+        }
+        let get = w.ask(others[0], 300, Request::Get(b"seat".into()));
+        w.run_until(w.now + SECOND);
+        let Some((_, Answer::Value(Some(seat)))) = &w.ops[get].end else { panic!("{:?}", w.ops[get]) };
+        assert!(winners.len() <= 1 && winners.iter().all(|i| *seat == format!("client {i}").into_bytes()));
+        assert!(seat.starts_with(b"client "));
+        (heard, lost) = (heard + winners.len(), lost + 1 - winners.len());
+    }
+    // Now and then the winner didn't hear of it.
+    assert!(heard > 50 && lost > 3, "{heard} {lost}");
+}
+
+/// `no` because of a value that isn't confirmed yet has to wait for that.
+#[test]
+fn no_waits_until_it_is_sure() {
+    let now = 2 * SECOND;
+    let (_dir, mut raft) = alone(&[(1, "x")]);
+    raft.finish(now).unwrap();
+    for pre in [true, false] {
+        raft.message(now, 1, 0, Message::Voted { pre, term: 2, yes: true }).unwrap();
+    }
+    raft.finish(now).unwrap();
+    let before = raft.clock;
+    let swap = |old: &str, new: &str| Request::Swap(b"a".into(), old.into(), new.into());
+    for (line, request) in [swap("y", "z"), swap("x", "y"), swap("x", "z"), swap("y", "z")].into_iter().enumerate() {
+        raft.request(now, (1, line as u64), request).unwrap();
+    }
+    let answers = |raft: &mut Raft, at, index| {
+        raft.message(now, 1, 0, Message::Appended { term: 2, at, fits: true, index }).unwrap();
+        let mut answers = Vec::new();
+        for out in raft.finish(now).unwrap() {
+            if let Out::Answer((_, line), answer) = out {
+                answers.push((line, answer));
+            }
+        }
+        answers
+    };
+    // Entry 1 is x, 2 is the start of the new leader, 3 is y and 4 is z.
+    let clock = raft.clock;
+    assert_eq!(answers(&mut raft, before, 1), []);
+    assert_eq!(answers(&mut raft, before, 2), []); // the value is confirmed, but there may be a newer leader
+    assert_eq!(answers(&mut raft, clock, 2), [(0, Answer::No)]);
+    assert_eq!(answers(&mut raft, clock, 3), [(1, Answer::Ok(2)), (2, Answer::No)]);
+    assert_eq!(answers(&mut raft, clock + 1, 4), [(3, Answer::Ok(3))]);
+}
+
 /// As long as there may be a leader that can still take a write, nobody hears `retry` for it.
 #[test]
 fn retry_comes_only_when_it_is_decided() {
@@ -779,10 +887,12 @@ fn retry_comes_only_when_it_is_decided() {
         last: 0,
         known: [0; MAX_NODES],
     };
-    for way in 0..3 {
+    let put = Request::Put(b"a".into(), b"1".into());
+    let swap = Request::Swap(b"a".into(), b"0".into(), b"1".into());
+    for (way, request) in (0..3).flat_map(|way| [(way, put.clone()), (way, swap.clone())]) {
         let (_dir, mut raft) = alone(&[]);
         raft.message(0, 1, 0, beat(1)).unwrap();
-        raft.request(0, (1, 1), Request::Put(b"a".into(), b"1".into()));
+        raft.request(0, (1, 1), request).unwrap();
         assert_eq!(retries(&mut raft, 0), 0);
         // Somebody wants to be the next leader, or the connection breaks.
         match way {

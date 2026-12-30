@@ -9,8 +9,8 @@
 
 use crate::log::{Found, Log, Values};
 use crate::raft::{Answer, Message, Out, Raft, Request, Time};
-use crate::store::{Change, Doing, Result, Trouble, MAX_VALUE};
-use crate::{net, wire, Line, MAX_LINE};
+use crate::store::{Change, Doing, Result, Trouble, MAX_KEY, MAX_VALUE};
+use crate::{net, wire, Line};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -30,9 +30,11 @@ const MAX_CLIENTS: usize = 1000;
 /// A client may have so many lines, or bytes of lines, on their way. Then it isn't read any further.
 const MAX_LINES: usize = 1000;
 const MAX_BYTES: usize = MAX_VALUE;
+/// The longest line that can be right, without its line break: a `swap`.
+const MAX_LINE: usize = "swap ".len() + MAX_KEY + " ".len() + MAX_VALUE + " ".len() + MAX_VALUE;
 /// What may wait to be sent to another node.
 const MAX_QUEUE: usize = 64 << 20;
-/// The disk is written after about so many bytes, or so many events.
+/// The disk is written after about so many bytes of work, or so many events.
 const MAX_BATCH: usize = 4 << 20;
 const MAX_EVENTS: usize = 10_000;
 
@@ -121,11 +123,11 @@ pub fn run(dir: &Path, me: usize, list: &str) -> Result<()> {
                 Event::Link(node, up) => raft.link(node, up),
                 Event::Open(connection, replies) => drop(clients.insert(connection, replies)),
                 Event::Closed(connection) => drop(clients.remove(&connection)),
-                Event::Request(connection, line, request) => raft.request(now(), (connection, line), request),
+                Event::Request(connection, line, request) => raft.request(now(), (connection, line), request)?,
                 Event::Trouble(trouble) => return Err(trouble),
             }
             count += 1;
-            if count >= MAX_EVENTS || raft.log().waiting() >= MAX_BATCH {
+            if count >= MAX_EVENTS || raft.log().work() >= MAX_BATCH {
                 break;
             }
             event = incoming.try_recv().ok();
@@ -483,8 +485,15 @@ fn parse(line: &[u8]) -> std::result::Result<Request, String> {
         }
         return crate::check_key(key).map(|()| Request::Get(key.into()));
     }
+    if let Some(rest) = line.strip_prefix(b"swap ") {
+        let mut parts = rest.splitn(3, |b| *b == b' ');
+        let (Some(key), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err("it isn't `swap K OLD NEW`".into());
+        };
+        return crate::check_swap(key, old, new).map(|()| Request::Swap(key.into(), old.into(), new.into()));
+    }
     if !line.starts_with(b"put ") && !line.starts_with(b"del ") {
-        return Err("it isn't `put K V`, `del K` or `get K`".into());
+        return Err("it isn't `put K V`, `swap K OLD NEW`, `del K` or `get K`".into());
     }
     match crate::parse(line)? {
         Line::Change(Change::Put(key, value)) => Ok(Request::Put(key.into(), value.into())),
@@ -519,6 +528,7 @@ fn answer_client(
             match reply {
                 Reply::Answer(_, Answer::Ok(n)) => writeln!(out, "ok {n}")?,
                 Reply::Answer(_, Answer::Nothing) => out.write_all(b"none\n")?,
+                Reply::Answer(_, Answer::No) => out.write_all(b"no\n")?,
                 Reply::Answer(_, Answer::Retry) => out.write_all(b"retry\n")?,
                 Reply::Answer(_, Answer::Value(found)) => {
                     let write = |_: &[u8], value: &[u8]| {

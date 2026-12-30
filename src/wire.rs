@@ -134,6 +134,10 @@ pub fn encode(group: u64, message: &Message) -> Vec<u8> {
                     bytes(o, key);
                     bytes(o, value);
                 }
+                Request::Swap(key, old, new) => {
+                    o.push(b's');
+                    [key, old, new].into_iter().for_each(|b| bytes(o, b));
+                }
                 Request::Del(key) => {
                     o.push(b'd');
                     bytes(o, key);
@@ -151,6 +155,7 @@ pub fn encode(group: u64, message: &Message) -> Vec<u8> {
                 Answer::Ok(n) => (b'o', *n),
                 Answer::Value(index) => (b'v', *index),
                 Answer::Nothing => (b'n', 0),
+                Answer::No => (b'x', 0),
                 Answer::Retry => (b'r', 0),
             };
             o.push(letter);
@@ -196,6 +201,10 @@ pub fn decode(message: &[u8]) -> Option<(u64, Message)> {
             let (id, term, at) = (p.number()?, p.number()?, p.number()?);
             let request = match p.byte()? {
                 b'p' => Request::Put(p.key()?.into(), p.bytes(MAX_VALUE)?.into()),
+                b's' => {
+                    let (key, old) = (p.key()?.into(), p.bytes(MAX_VALUE)?.into());
+                    Request::Swap(key, old, p.bytes(MAX_VALUE)?.into())
+                }
                 b'd' => Request::Del(p.key()?.into()),
                 b'g' => Request::Get(p.key()?.into()),
                 _ => return None,
@@ -208,6 +217,7 @@ pub fn decode(message: &[u8]) -> Option<(u64, Message)> {
                 b'o' => Answer::Ok(n),
                 b'v' => Answer::Value(n),
                 b'n' => Answer::Nothing,
+                b'x' => Answer::No,
                 b'r' => Answer::Retry,
                 _ => return None,
             };
@@ -258,12 +268,15 @@ mod tests {
             Message::Voted { pre: false, term: 1, yes: true },
             Message::Append { term: 1, at: 2, before: (3, 4), entries: Arc::new(entries), commit: 5, last: 6, known },
             Message::Appended { term: 1, at: 2, fits: false, index: 3 },
-            Message::Pass { id: 1, term: 2, at: 3, request: Request::Put(b"k".into(), long) },
+            Message::Pass { id: 1, term: 2, at: 3, request: Request::Put(b"k".into(), long.clone()) },
+            Message::Pass { id: 1, term: 2, at: 3, request: Request::Swap(vec![1; MAX_KEY], long.clone(), long) },
+            Message::Pass { id: 1, term: 2, at: 3, request: Request::Swap(b"k".into(), vec![], b" x".into()) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Del(b"k".into()) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Get(b"k".into()) },
             Message::Passed { id: 1, answer: Answer::Ok(2) },
             Message::Passed { id: 1, answer: Answer::Value(2) },
             Message::Passed { id: 1, answer: Answer::Nothing },
+            Message::Passed { id: 1, answer: Answer::No },
             Message::Passed { id: 1, answer: Answer::Retry },
         ];
         for message in messages {

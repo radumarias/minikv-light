@@ -82,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 27] = [
+    let wrong: [&[&str]; 34] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -101,6 +101,13 @@ fn typed_wrong() {
         &["put", "a", "b", "ttl", "1000000001"],
         &["put", "a", "b", "ttl", "18446744073709551617"],
         &["put", "a", "b", "ttl", "5", "5"],
+        &["swap"],
+        &["swap", "a"],
+        &["swap", "a", "b"],
+        &["swap", "", "b", "c"],
+        &["swap", &long_key, "b", "c"],
+        &["swap", "a", "b", "c", "d"],
+        &["swap", "a", "b", "c", "ttl", "5"],
         &["del"],
         &["del", ""],
         &["del", "a", "b"],
@@ -124,11 +131,13 @@ fn no_store_yet() {
     let (_top, dir) = store();
     says(&run(&dir, &["get", "a"]), 1, "");
     says(&run(&dir, &["scan"]), 0, "");
+    says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
     assert!(!dir.exists());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("notes.txt"), "mine").unwrap();
     says(&run(&dir, &["get", "a"]), 1, "");
     says(&run(&dir, &["scan"]), 0, "");
+    says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
     says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
@@ -145,7 +154,8 @@ fn no_store_yet() {
 fn the_folder_is_a_file() {
     let (_top, path) = store();
     fs::write(&path, "mine").unwrap();
-    for args in [&["put", "a", "1"][..], &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"]] {
+    let swap = &["swap", "a", "1", "2"];
+    for args in [&["put", "a", "1"][..], swap, &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"]] {
         says(&run(&path, args), 3, "");
     }
     assert_eq!(fs::read(&path).unwrap(), b"mine");
@@ -162,7 +172,9 @@ fn a_damaged_file_stops_every_command() {
     changed[i] = b'c';
     for bad in [&changed[..], &good[..good.len() - 1], &[], b"something else"] {
         fs::write(dir.join(DATA), bad).unwrap();
-        for args in [&["put", "a", "1"][..], &["del", "a"], &["get", "a"], &["scan"], &["compact"]] {
+        let swaps = [&["swap", "a", "1", "2"][..], &["swap", "a", "x", "2"]];
+        for args in [&["put", "a", "1"][..], &["del", "a"], &["get", "a"], &["scan"], &["compact"]].iter().chain(&swaps)
+        {
             let out = run(&dir, args);
             says(&out, 3, "");
             assert!(String::from_utf8_lossy(&out.stderr).contains("minikv.data is damaged"));
@@ -352,6 +364,65 @@ fn many_at_the_same_time() {
     assert_eq!(run(&dir, &["scan"]).stdout.iter().filter(|b| **b == b'\n').count(), 80);
 }
 
+#[test]
+fn swap_sets_only_what_is_there() {
+    let (_top, dir) = store();
+    says(&run(&dir, &["put", "seat", "free"]), 0, "ok 1\n");
+    says(&run(&dir, &["swap", "seat", "free", "anna"]), 0, "ok 2\n");
+    for (key, old) in [("seat", "free"), ("seat", "ann"), ("seat", ""), ("seat", "anna "), ("sea", "anna"), ("x", "")] {
+        says(&run(&dir, &["swap", key, old, "ben"]), 1, "no\n");
+    }
+    says(&run(&dir, &["get", "seat"]), 0, "anna\n");
+    // A `no` has no number. The same value once more has one.
+    says(&run(&dir, &["swap", "seat", "anna", "anna"]), 0, "ok 3\n");
+    says(&run(&dir, &["swap", "seat", "anna", ""]), 0, "ok 4\n");
+    says(&run(&dir, &["swap", "seat", "", " a\tb\n"]), 0, "ok 5\n");
+    says(&run(&dir, &["swap", "seat", " a\tb\n", "ttl 1"]), 0, "ok 6\n");
+    says(&run(&dir, &["del", "seat"]), 0, "ok 7\n");
+    says(&run(&dir, &["swap", "seat", "ttl 1", "x"]), 1, "no\n");
+
+    // The new value has no time, and one that has ended is gone.
+    says(&load(&dir, b"put a 1 ttl 2\nput b 1 ttl 2\nput c 1 ttl 2\n"), 0, oks(8..=10));
+    says(&run(&dir, &["swap", "a", "1", "2"]), 0, "ok 11\n");
+    says(&run(&dir, &["swap", "b", "1", "1"]), 0, "ok 12\n");
+    std::thread::sleep(Duration::from_millis(2100));
+    says(&run(&dir, &["swap", "c", "1", "2"]), 1, "no\n");
+    says(&run(&dir, &["scan"]), 0, "a\t2\nb\t1\n");
+
+    // Not in `load` and `batch`.
+    says(&load(&dir, b"swap a 2 3\n"), 2, "");
+    says(&batch(&dir, b"put x 1\nswap a 2 3\n"), 2, "");
+    says(&run(&dir, &["scan"]), 0, "a\t2\nb\t1\n");
+}
+
+/// Each time all want the same, and one gets it.
+#[test]
+fn only_one_swap_wins() {
+    let (_top, dir) = store();
+    for round in 1..=10 {
+        says(&run(&dir, &["put", "seat", "free"]), 0, format!("ok {}\n", 2 * round - 1));
+        let children: Vec<_> = (0..10)
+            .map(|i| {
+                let mut c = minikv(&dir);
+                c.args(["swap", "seat", "free", &format!("client {i}")]);
+                c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for (i, child) in children.into_iter().enumerate() {
+            let out = child.wait_with_output().unwrap();
+            if out.status.success() {
+                says(&out, 0, format!("ok {}\n", 2 * round));
+                winners.push(i);
+            } else {
+                says(&out, 1, "no\n");
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        says(&run(&dir, &["get", "seat"]), 0, format!("client {}\n", winners[0]));
+    }
+}
+
 /// `minikv shop scan | minikv shop load`: neither may wait for the other for ever.
 #[test]
 fn scan_into_load() {
@@ -424,6 +495,11 @@ fn output_that_fails() {
     assert_eq!(code(&["put", "a", "1"]), Some(3));
     assert_eq!(code(&["get", "a"]), Some(3));
     assert_eq!(code(&["scan"]), Some(3));
+    assert_eq!(code(&["swap", "a", "2", "3"]), Some(3));
+    // Nobody may take a `no` for an `ok`, also if the output is closed.
+    let mut child = minikv(&dir).args(["swap", "a", "2", "3"]).stdout(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    assert_ne!(child.wait().unwrap().code(), Some(0));
     says(&run(&dir, &["get", "a"]), 0, "1\n");
     // `scan | head`: whoever has seen enough may go.
     let mut child = minikv(&dir).arg("scan").stdout(Stdio::piped()).spawn().unwrap();

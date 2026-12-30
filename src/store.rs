@@ -413,6 +413,12 @@ impl Batch {
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
+
+    /// What comes from this place on, if that is already in the batch and not in the file.
+    pub fn from(&self, place: Place) -> Option<&[u8]> {
+        let start = self.place.at - self.bytes.len() as u64;
+        place.at.checked_sub(start).map(|at| &self.bytes[at as usize..])
+    }
 }
 
 impl Data {
@@ -711,6 +717,27 @@ pub fn make_node_file(dir: &Path, folder: &File, state: Record) -> Result<()> {
     w.replace(folder, 1, None, false, |write| write(state))
 }
 
+/// Gives the key a new value, but only if it has the old one, and returns the number of that write.
+/// Otherwise it is None, and nothing is changed, also if there is no store.
+pub fn swap(dir: &Path, key: &[u8], old: &[u8], new: &[u8]) -> Result<Option<u64>> {
+    let mut w = Writer { dir: dir.into(), path: dir.join(NAME), data: None, try_again_at: 0 };
+    let Some(folder) = w.lock_if_there()? else { return Ok(None) };
+    let mut end_of_old = None;
+    let each = |r: Record, _| {
+        if r.key == key {
+            end_of_old = (r.is_put() && r.value == old).then_some(r.end);
+        }
+    };
+    let Some(data) = Data::open(dir, true, each)? else { return Ok(None) };
+    let now = clock::now(); // only here, because the check may have taken a while
+    if end_of_old.is_none_or(|end| end <= now) {
+        disk::sync(&data.file).doing("read", &w.path)?; // for the same reason as in `read`
+        return Ok(None);
+    }
+    w.settle(&folder)?;
+    w.write(&folder, data, now, [Change::Put(key, new)]).map(Some)
+}
+
 /// Changes a store. It holds the lock only while it works, not between two calls.
 pub struct Writer {
     dir: PathBuf,
@@ -739,8 +766,18 @@ impl Writer {
     /// Carries out the changes, all or none, and returns the number of the last write.
     pub fn change<'a>(&mut self, changes: impl IntoIterator<Item = Change<'a>, IntoIter: Clone>) -> Result<u64> {
         let folder = self.lock()?;
-        let mut data = self.take_current(&folder)?;
-        let now = clock::now();
+        let data = self.take_current(&folder)?;
+        self.write(&folder, data, clock::now(), changes)
+    }
+
+    /// The same, when the folder is locked and its data file is checked.
+    fn write<'a>(
+        &mut self,
+        folder: &File,
+        mut data: Data,
+        now: u64,
+        changes: impl IntoIterator<Item = Change<'a>, IntoIter: Clone>,
+    ) -> Result<u64> {
         let records = changes.into_iter().map(|c| c.record(now));
         let (mut count, mut end) = (0, data.head.end);
         for record in records.clone() {
@@ -754,7 +791,7 @@ impl Writer {
             disk::sync(&data.file).doing("write", &self.path)?;
         } else if end > too_big.max(self.try_again_at) {
             let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, records.clone(), now, write);
-            match self.replace(&folder, data.head.n + count, Some(&data.file), true, fill) {
+            match self.replace(folder, data.head.n + count, Some(&data.file), true, fill) {
                 Ok(()) => return Ok(data.head.n + count),
                 Err(_) if data.is_at(&self.path).unwrap_or(false) => {
                     self.try_again_at = end + end / 4;
@@ -783,8 +820,12 @@ impl Writer {
     }
 
     fn lock(&self) -> Result<File> {
-        let folder = lock(&self.dir, true)?.ok_or_else(|| self.gone())?;
-        if is_node(&self.dir)? {
+        self.lock_if_there()?.ok_or_else(|| self.gone())
+    }
+
+    fn lock_if_there(&self) -> Result<Option<File>> {
+        let folder = lock(&self.dir, true)?;
+        if folder.is_some() && is_node(&self.dir)? {
             return Err(Trouble(format!("{} belongs to a node, so only the node writes there", self.dir.display())));
         }
         Ok(folder)

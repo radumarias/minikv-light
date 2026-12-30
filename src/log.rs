@@ -13,7 +13,7 @@ use crate::store::{
     self, damaged, Batch, Data, Doing, Place, Record, Result, Trouble, Walk, FRONT, NODE_DEL, NODE_FRONT, NODE_NAME,
     NODE_PUT, NODE_START, NODE_STATE, SUM,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
@@ -125,6 +125,8 @@ struct Coming {
     kind: u8,
     key: Vec<u8>,
     place: Place,
+    /// The length of the value.
+    len: usize,
 }
 
 /// Where the value of a key is: the index of its entry, and the place of that.
@@ -133,8 +135,8 @@ pub type Found = (u64, Place);
 /// The part that is known from reading the file from its start to its end.
 struct Known {
     state: State,
-    /// The confirmed keys.
-    keys: BTreeMap<Vec<u8>, Found>,
+    /// The confirmed keys, where their values are, and how long these are.
+    keys: BTreeMap<Vec<u8>, (Found, usize)>,
     /// Term and N of the last confirmed entry, or 0.
     commit_term: u64,
     commit_n: u64,
@@ -142,6 +144,8 @@ struct Known {
     group: u64,
     /// What isn't confirmed yet, right behind `state.commit`.
     coming: VecDeque<Coming>,
+    /// The keys that those change, each with the index of the entry.
+    changing: BTreeSet<(Vec<u8>, u64)>,
     /// Some entries and their places: every 64th, and each that took the place of an older one. Between
     /// two of them the entries stand in their order in the file.
     marks: BTreeMap<u64, Place>,
@@ -155,11 +159,16 @@ impl Known {
     /// Takes in an entry. It isn't confirmed yet.
     fn add(&mut self, index: u64, coming: Coming) {
         if index <= self.last() {
-            self.coming.truncate((index - self.state.commit - 1) as usize);
+            for (gone, entry) in (index..).zip(self.coming.drain((index - self.state.commit - 1) as usize..)) {
+                self.changing.remove(&(entry.key, gone));
+            }
             self.marks.split_off(&index);
             self.marks.insert(index, coming.place);
         } else if index % MARK_EVERY == 1 {
             self.marks.insert(index, coming.place);
+        }
+        if coming.kind != NODE_START {
+            self.changing.insert((coming.key.clone(), index));
         }
         self.coming.push_back(coming);
     }
@@ -169,12 +178,23 @@ impl Known {
         let entry = self.coming.pop_front().expect("only what is there gets confirmed");
         self.state.commit += 1;
         (self.commit_term, self.commit_n) = (entry.term, entry.n);
+        let change = (entry.key, self.state.commit);
+        self.changing.remove(&change);
+        let (key, index) = change;
         match entry.kind {
-            NODE_PUT => drop(self.keys.insert(entry.key, (self.state.commit, entry.place))),
-            NODE_DEL => drop(self.keys.remove(&entry.key)),
-            _ if self.state.commit == 1 && entry.key.len() == 8 => self.group = word_at(&entry.key, 0),
+            NODE_PUT => drop(self.keys.insert(key, ((index, entry.place), entry.len))),
+            NODE_DEL => drop(self.keys.remove(&key)),
+            _ if index == 1 && key.len() == 8 => self.group = word_at(&key, 0),
             _ => {}
         }
+    }
+
+    /// Where the value of a key is and how long it is, as if all entries were confirmed.
+    fn newest(&self, key: &[u8]) -> Option<(Found, usize)> {
+        let all = (key.to_vec(), 0)..=(key.to_vec(), u64::MAX);
+        let Some((_, index)) = self.changing.range(all).next_back() else { return self.keys.get(key).copied() };
+        let entry = &self.coming[(index - self.state.commit - 1) as usize];
+        (entry.kind == NODE_PUT).then_some(((*index, entry.place), entry.len))
     }
 
     /// Takes in a record of the file. The error says what is wrong with it.
@@ -196,7 +216,8 @@ impl Known {
                 if index <= self.state.commit || index > self.last() + 1 {
                     return Err("it is out of its order");
                 }
-                self.add(index, Coming { term, n, kind: r.kind, key: r.key.into(), place });
+                let len = r.value.len() - NODE_FRONT;
+                self.add(index, Coming { term, n, kind: r.kind, key: r.key.into(), place, len });
             }
             _ => {}
         }
@@ -213,6 +234,7 @@ fn read_file(path: &Path, write: bool) -> Result<Option<(Data, Known)>> {
         commit_n: 0,
         group: 0,
         coming: VecDeque::new(),
+        changing: BTreeSet::new(),
         marks: BTreeMap::new(),
     };
     let data = Data::open_file(path, true, write, |record, place| {
@@ -245,7 +267,7 @@ impl Values {
 
 /// The confirmed keys of a node that is stopped, for `get` and `scan`.
 pub struct Stopped {
-    keys: BTreeMap<Vec<u8>, Found>,
+    keys: BTreeMap<Vec<u8>, (Found, usize)>,
     values: Values,
 }
 
@@ -265,7 +287,7 @@ impl Stopped {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.keys.get(key).map(|found| self.values.at(*found, |_, value| value.to_vec())).transpose()
+        self.keys.get(key).map(|(found, _)| self.values.at(*found, |_, value| value.to_vec())).transpose()
     }
 
     /// Calls `each` with every key and value, sorted by key, until it returns an error.
@@ -273,7 +295,7 @@ impl Stopped {
         &self,
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.keys.values().try_for_each(|found| self.values.at(*found, &mut each)?)
+        self.keys.values().try_for_each(|(found, _)| self.values.at(*found, &mut each)?)
     }
 }
 
@@ -299,6 +321,8 @@ pub struct Log {
     path: PathBuf,
     known: Known,
     batch: Batch,
+    /// So many bytes of values were compared since the last `flush`.
+    compared: usize,
     values: Values,
     /// `known.state` as it is in the file.
     saved: State,
@@ -346,6 +370,7 @@ impl Log {
         let file = data.file.try_clone().doing("open", &path)?;
         Ok(Log {
             batch: data.batch(),
+            compared: 0,
             values: Values { file: Arc::new(file), path: Arc::new(path.clone()) },
             saved: known.state.clone(),
             looked_up: VecDeque::new(),
@@ -374,11 +399,23 @@ impl Log {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Found> {
-        self.known.keys.get(key).copied()
+        self.known.keys.get(key).map(|(found, _)| *found)
+    }
+
+    /// Does the key have this value after the last entry, whether that is confirmed or not?
+    pub fn holds(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        let Some((found, _)) = self.known.newest(key).filter(|(_, len)| *len == value.len()) else {
+            return Ok(false);
+        };
+        self.compared += value.len();
+        match self.batch.from(found.1) {
+            Some(record) => Ok(record[FRONT + key.len() + NODE_FRONT..].starts_with(value)),
+            None => self.values.at(found, |_, v| v == value),
+        }
     }
 
     #[cfg(test)]
-    pub fn keys(&self) -> &BTreeMap<Vec<u8>, Found> {
+    pub fn keys(&self) -> &BTreeMap<Vec<u8>, (Found, usize)> {
         &self.known.keys
     }
 
@@ -412,7 +449,7 @@ impl Log {
         full.extend(value);
         let place = self.batch.add(Record::of_node(kind, key, &full));
         self.looked_up.retain(|(_, index)| *index < e.index);
-        self.known.add(e.index, Coming { term: e.term, n: e.n, kind, key: key.into(), place });
+        self.known.add(e.index, Coming { term: e.term, n: e.n, kind, key: key.into(), place, len: value.len() });
     }
 
     /// Confirms the next entry.
@@ -420,14 +457,16 @@ impl Log {
         self.known.confirm();
     }
 
-    /// The bytes that wait for `flush`.
-    pub fn waiting(&self) -> usize {
-        self.batch.len()
+    /// About how much work there was since the last `flush`: the bytes that wait for it, and those
+    /// that were compared.
+    pub fn work(&self) -> usize {
+        self.batch.len() + self.compared
     }
 
     /// Makes everything safe, all of it or nothing. That something is confirmed is no reason to
     /// write, but goes along with the rest or if `all`.
     pub fn flush(&mut self, all: bool) -> Result<()> {
+        self.compared = 0;
         let state = &self.known.state;
         let commit = if all { self.saved.commit } else { state.commit };
         if self.batch.is_empty() && *state == (State { commit, ..self.saved.clone() }) {

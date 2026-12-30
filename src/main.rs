@@ -19,8 +19,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
-const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch\n\
-                     or: minikv <dir> node ID ADDR,ADDR,...";
+const USAGE: &str = "\
+usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch
+or: minikv <dir> node ID ADDR,ADDR,...";
 
 /// The longest line for `load` that can be right, without its line break.
 const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + " ttl 1000000000".len();
@@ -67,6 +68,16 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
             let seconds = check_seconds(seconds).map_err(Stop::Wrong)?;
             write(dir, checked(Change::PutFor(key, value, seconds))?)?
         }
+        [b"swap", key, old, new] => {
+            check_swap(key, old, new).map_err(Stop::Wrong)?;
+            let Some(n) = store::swap(dir, key, old, new)? else {
+                // Not like `get` if nobody listens: exit code 0 would say that it was done.
+                let said = io::stdout().write_all(b"no\n").and_then(|()| io::stdout().flush());
+                said.map_err(|e| Stop::Trouble(format!("nothing was changed, but can't say `no` on the output: {e}")))?;
+                return Ok(1);
+            };
+            say_ok(n..=n)?;
+        }
         [b"del", key] => write(dir, checked(Change::Del(key))?)?,
         [b"get", key] => {
             check_key(key).map_err(Stop::Wrong)?;
@@ -97,6 +108,17 @@ fn check_key(key: &[u8]) -> Result<(), String> {
         1..=MAX_KEY => Ok(()),
         n => Err(format!("the key has {n} bytes, but at most {MAX_KEY} are allowed")),
     }
+}
+
+fn check_value(value: &[u8]) -> Result<(), String> {
+    match value.len() {
+        0..=MAX_VALUE => Ok(()),
+        n => Err(format!("the value has {n} bytes, but at most {MAX_VALUE} are allowed")),
+    }
+}
+
+fn check_swap(key: &[u8], old: &[u8], new: &[u8]) -> Result<(), String> {
+    check_key(key).and_then(|()| check_value(old)).and_then(|()| check_value(new))
 }
 
 fn check_seconds(digits: &[u8]) -> Result<u64, String> {
@@ -135,12 +157,10 @@ fn is_digits(text: &[u8]) -> bool {
 fn check(change: Change) -> Result<Change, String> {
     let (Change::Put(key, _) | Change::PutFor(key, ..) | Change::Del(key)) = change;
     check_key(key)?;
-    match change {
-        Change::Put(_, v) | Change::PutFor(_, v, _) if v.len() > MAX_VALUE => {
-            Err(format!("the value has {} bytes, but at most {MAX_VALUE} are allowed", v.len()))
-        }
-        _ => Ok(change),
+    if let Change::Put(_, value) | Change::PutFor(_, value, _) = change {
+        check_value(value)?;
     }
+    Ok(change)
 }
 
 fn checked(change: Change) -> Result<Change, Stop> {

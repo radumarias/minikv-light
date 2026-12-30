@@ -9,6 +9,10 @@
 //! * A `get` gets its place behind all entries that the leader has at that moment. The answer goes
 //!   out when these are confirmed and when more than half of the nodes have said, after the `get`
 //!   had come, that this is still the leader.
+//! * For a `swap` the leader looks at the value that the key has at the end of its log. If it is the
+//!   right one, a `put` goes there. That needs no other check later: in the end the entries in front of
+//!   it are the same for all, or it isn't there. If it is another value, the answer has to wait like
+//!   that of a `get`, because that value may never get confirmed, or there may be a newer leader.
 //! * Any node takes requests and passes them on to the leader. When a node says `retry` for a write,
 //!   that write is in the log already or never gets there. So it can't undo a later one.
 //! * A node with an empty folder can't know whether it is new or has lost its folder. With the folder
@@ -64,6 +68,8 @@ pub type Origin = (u64, u64);
 #[derive(Clone, PartialEq, Debug)]
 pub enum Request {
     Put(Vec<u8>, Vec<u8>),
+    /// The key, the value that it has to have, and the new one.
+    Swap(Vec<u8>, Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
     Get(Vec<u8>),
 }
@@ -74,6 +80,8 @@ pub enum Answer<V> {
     Ok(u64),
     Value(V),
     Nothing,
+    /// To a `swap`: the value is another one.
+    No,
     Retry,
 }
 
@@ -182,8 +190,9 @@ struct Write {
 struct Read {
     index: u64,
     at: Time,
-    key: Vec<u8>,
-    result: Option<Found>,
+    /// None for a `swap` that found another value.
+    key: Option<Vec<u8>>,
+    result: Answer<Found>,
     who: Who,
 }
 
@@ -355,6 +364,7 @@ impl Raft {
                     Answer::Ok(n) => Answer::Ok(n),
                     Answer::Value((index, _)) => Answer::Value(index),
                     Answer::Nothing => Answer::Nothing,
+                    Answer::No => Answer::No,
                     Answer::Retry => Answer::Retry,
                 };
                 self.send(node, Message::Passed { id, answer });
@@ -380,47 +390,52 @@ impl Raft {
         }
     }
 
-    pub fn request(&mut self, now: Time, origin: Origin, request: Request) {
+    pub fn request(&mut self, now: Time, origin: Origin, request: Request) -> Result<()> {
         // Those that came before go first.
         if self.waiting.is_empty() && self.can_place() {
-            self.place(now, origin, request);
-        } else {
-            self.waiting.push_back((now, origin, request));
+            return self.place(now, origin, request);
         }
+        self.waiting.push_back((now, origin, request));
+        Ok(())
     }
 
     fn can_place(&self) -> bool {
         matches!(self.role, Role::Leader(_)) || self.leader.is_some_and(|l| self.linked[l])
     }
 
-    fn place(&mut self, now: Time, origin: Origin, request: Request) {
+    fn place(&mut self, now: Time, origin: Origin, request: Request) -> Result<()> {
         if matches!(self.role, Role::Leader(_)) {
             return self.lead(now, Who::Here(origin), request);
         }
-        let Some(leader) = self.leader else { return };
+        let Some(leader) = self.leader else { return Ok(()) };
         self.next_id += 1;
         let (id, term) = (self.next_id, self.state().term);
         self.passed_on.insert(id, PassedOn { origin, since: now, term, is_read: matches!(request, Request::Get(_)) });
         self.send(leader, Message::Pass { id, term, at: self.leader_at, request });
+        Ok(())
     }
 
     /// The leader gives the request its place in the log.
-    fn lead(&mut self, now: Time, who: Who, request: Request) {
+    fn lead(&mut self, now: Time, who: Who, request: Request) -> Result<()> {
         let at = self.moment(now);
         let term = self.state().term;
-        let Role::Leader(leader) = &mut self.role else { return };
-        let what = match &request {
-            Request::Put(key, value) => What::Put(key, value),
-            Request::Del(key) => What::Del(key),
-            Request::Get(_) => {
-                let Request::Get(key) = request else { unreachable!() };
-                leader.reads.push_back(Read { index: self.log.last().1, at, key, result: None, who });
-                self.read();
-                return;
+        let Role::Leader(leader) = &mut self.role else { return Ok(()) };
+        let (key, result) = match request {
+            Request::Get(key) => (Some(key), Answer::Nothing),
+            Request::Swap(key, old, _) if !self.log.holds(&key, &old)? => (None, Answer::No),
+            Request::Put(..) | Request::Swap(..) | Request::Del(_) => {
+                let what = match &request {
+                    Request::Put(key, value) | Request::Swap(key, _, value) => What::Put(key, value),
+                    Request::Del(key) | Request::Get(key) => What::Del(key),
+                };
+                let (index, n) = self.log.add(term, what);
+                leader.writes.push_back(Write { index, n, since: now, who });
+                return Ok(());
             }
         };
-        let (index, n) = self.log.add(term, what);
-        leader.writes.push_back(Write { index, n, since: now, who });
+        leader.reads.push_back(Read { index: self.log.last().1, at, key, result, who });
+        self.read();
+        Ok(())
     }
 
     /// Looks up what those reads get whose place is right behind the last confirmed entry.
@@ -430,7 +445,9 @@ impl Raft {
                 if read.index != self.log.state().commit {
                     break;
                 }
-                read.result = self.log.get(&read.key);
+                if let Some(key) = &read.key {
+                    read.result = self.log.get(key).map_or(Answer::Nothing, Answer::Value);
+                }
                 leader.read += 1;
             }
         }
@@ -463,7 +480,7 @@ impl Raft {
             Message::Pass { id, term, at, request } => {
                 let leads = matches!(self.role, Role::Leader(_)) && term == self.state().term;
                 if leads && now.saturating_sub(at) <= TOO_OLD {
-                    self.lead(now, Who::There(from, id), request);
+                    self.lead(now, Who::There(from, id), request)?;
                 } else {
                     self.send(from, Message::Passed { id, answer: Answer::Retry });
                 }
@@ -477,6 +494,7 @@ impl Raft {
                             return Ok(());
                         }
                         Answer::Nothing => Answer::Nothing,
+                        Answer::No => Answer::No,
                         Answer::Retry => Answer::Retry,
                     };
                     self.out.push(Out::Answer(origin, answer));
@@ -877,7 +895,7 @@ impl Raft {
         self.follow_the_clock(now);
         while !self.waiting.is_empty() && self.can_place() {
             let (_, origin, request) = self.waiting.pop_front().expect("it isn't empty");
-            self.place(now, origin, request);
+            self.place(now, origin, request)?;
         }
 
         let idle = now >= self.written + IDLE;
@@ -970,15 +988,8 @@ impl Raft {
             if !is_done && now < r.at + PATIENCE {
                 break;
             }
-            answers.push((
-                r.who,
-                match r.result {
-                    _ if !is_done => Answer::Retry,
-                    Some(found) => Answer::Value(found),
-                    None => Answer::Nothing,
-                },
-            ));
-            leader.reads.pop_front();
+            let r = leader.reads.pop_front().expect("it was there");
+            answers.push((r.who, if is_done { r.result } else { Answer::Retry }));
             leader.read = leader.read.saturating_sub(1);
         }
         answers.into_iter().for_each(|(who, answer)| self.answer(who, answer));

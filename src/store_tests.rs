@@ -211,6 +211,59 @@ fn every_step_may_fail() {
 }
 
 #[test]
+fn swap_does_all_or_nothing() {
+    // The second store is just too big, so that the write makes it small as well.
+    for size in [1, 200] {
+        for fail_at in 0.. {
+            let dir = temp();
+            let mut w = Writer::open(dir.path()).unwrap();
+            for i in 0..10 {
+                let value = vec![i; size];
+                w.change([Change::PutFor(b"a", &value, 1000), Change::Put(b"b", b"1")]).unwrap();
+            }
+            let before = state(dir.path()).unwrap();
+
+            trace::start(Some(fail_at));
+            let result = swap(dir.path(), b"a", &vec![9; size], b"new");
+            let steps = trace::steps();
+            trace::start(None);
+            let found = state(dir.path()).unwrap();
+            let after = expected(&before, &Task::Write(vec![Op::Put(b"a".into(), b"new".into())]));
+            if fail_at >= steps.len() {
+                assert_eq!((result.unwrap(), found), (Some(21), after));
+                break;
+            }
+            assert!(found == after || found == before && result.is_err());
+        }
+    }
+}
+
+#[test]
+fn swap_says_no() {
+    let dir = temp();
+    assert_eq!(swap(dir.path(), b"a", b"", b"1").unwrap(), None);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let start = 1_800_000_000_000;
+    clock::SET.set(Some(start));
+    Writer::open(dir.path()).unwrap().change([Change::PutFor(b"a", b"1", 5), Change::Put(b"b", b"2")]).unwrap();
+    let bytes = fs::read(dir.path().join(NAME)).unwrap();
+    trace::start(None);
+    clock::SET.set(Some(start + 5000));
+    for (key, old) in [(b"a", b"1"), (b"b", b"1"), (b"c", b"1")] {
+        assert_eq!(swap(dir.path(), key, old, b"3").unwrap(), None);
+    }
+    // It writes nothing, but what it has seen is safe.
+    assert!(trace::steps().iter().all(|(_, step)| matches!(step, Step::Sync)) && trace::steps().len() == 3);
+    assert!(fs::read(dir.path().join(NAME)).unwrap() == bytes);
+    // A moment before its end the key is still there, and then it stays.
+    clock::SET.set(Some(start + 4999));
+    assert_eq!(swap(dir.path(), b"a", b"1", b"3").unwrap(), Some(3));
+    clock::SET.set(Some(start + 5000));
+    assert_eq!(get(dir.path(), b"a").unwrap().unwrap(), b"3");
+}
+
+#[test]
 fn making_a_store_may_fail_at_every_step() {
     for fail_at in 0.. {
         let top = temp();
