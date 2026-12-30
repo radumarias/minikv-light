@@ -9,8 +9,8 @@
 //! ```
 //!
 //! Between them are zeros. The base says what the slots said when the file was new: up to there
-//! the log is what was left when the store was made small, and behind that are single writes. Only
-//! `repair.rs` needs to know. Files from before there was a `repair` have zeros there.
+//! the log is what was left when the store was made small, and behind that is one write after the
+//! other. Only `repair.rs` needs to know. Files from before there was a `repair` have zeros there.
 //!
 //! In a record with an end, the value starts with the time of that end. When the end
 //! comes, nothing is written: whoever reads leaves the key out, and `compact` drops it.
@@ -78,6 +78,10 @@ const PUT: u8 = 1;
 const DEL: u8 = 2;
 const COMMIT: u8 = 3;
 const PUT_UNTIL: u8 = 4;
+/// The changes from here to the next `COMMIT` are writes of their own that were only made safe together.
+/// Without this, they belong together as in a `batch`, if there are more than one. Files from before
+/// there was a `repair` never have it.
+const EACH: u8 = 11;
 
 /// The kinds of records in the file of a node, see `log.rs`.
 pub const NODE_PUT: u8 = 5;
@@ -173,6 +177,12 @@ pub struct Record<'a> {
 }
 
 impl<'a> Record<'a> {
+    const EACH: Record<'static> = Record { kind: EACH, key: &[], value: &[], end: NEVER };
+
+    fn commit(old_slot: &'a [u8; SLOT]) -> Self {
+        Record { kind: COMMIT, key: &[], value: old_slot, end: NEVER }
+    }
+
     /// One for the file of a node.
     pub fn of_node(kind: u8, key: &'a [u8], value: &'a [u8]) -> Self {
         Record { kind, key, value, end: NEVER }
@@ -180,6 +190,11 @@ impl<'a> Record<'a> {
 
     fn is_put(&self) -> bool {
         matches!(self.kind, PUT | PUT_UNTIL)
+    }
+
+    /// Does it count for N?
+    fn is_write(&self) -> bool {
+        !matches!(self.kind, COMMIT | EACH)
     }
 
     /// How many bytes it takes in the log.
@@ -195,6 +210,9 @@ pub struct Place {
     pub at: u64,
     pub before: u64,
 }
+
+/// Where the log starts.
+const START: Place = Place { at: LOG, before: crc::START };
 
 fn encode(out: &mut Vec<u8>, sum: &mut u64, r: Record) {
     let start = out.len();
@@ -297,6 +315,7 @@ impl<'a> Walk<'a> {
             (NODE_START, true) => key <= MAX_GROUP && value == NODE_FRONT,
             (NODE_STATE, true) => key == 0 && value <= MAX_STATE,
             (COMMIT, _) => key == 0 && value == SLOT,
+            (EACH, false) => key == 0 && value == 0,
             _ => false,
         };
         let body = key + value;
@@ -426,7 +445,7 @@ impl Batch {
         let place = self.place;
         encode(&mut self.bytes, &mut self.place.before, record);
         self.place.at += record.size();
-        self.count += 1;
+        self.count += record.is_write() as u64;
         place
     }
 
@@ -489,8 +508,7 @@ impl Data {
             }
             each(record, place)
         };
-        let start = Place { at: LOG, before: crc::START };
-        let mut walk = Walk::new(&file, path, node, start, 1 << 20);
+        let mut walk = Walk::new(&file, path, node, START, 1 << 20);
         while walk.place.at < head.end {
             let place = walk.place;
             each(walk.next(head.end)?, place)?;
@@ -516,9 +534,8 @@ impl Data {
             }
             if record.kind == COMMIT {
                 old = Some(<[u8; SLOT]>::try_from(record.value).unwrap());
-            } else {
-                n += 1;
             }
+            n += record.is_write() as u64;
             each(record, place)?;
         }
         let old = old.ok_or_else(bad_slot)?;
@@ -579,7 +596,7 @@ impl Data {
         let end = self.head.end;
         let n = self.head.n + batch.count;
         let Batch { mut bytes, place: Place { before: mut sum, .. }, .. } = batch;
-        encode(&mut bytes, &mut sum, Record { kind: COMMIT, key: &[], value: &self.slots[older], end: NEVER });
+        encode(&mut bytes, &mut sum, Record::commit(&self.slots[older]));
 
         let first_step = || {
             if self.file.metadata()?.len() != end {
@@ -709,7 +726,7 @@ fn copy<'a>(
     let end = data.head.end;
     let places = data.live.places(now);
     let (old, new) = places.split_at(places.partition_point(|at| *at < end));
-    let mut walk = Walk::new(&data.file, path, false, Place { at: LOG, before: crc::START }, 1 << 20);
+    let mut walk = Walk::new(&data.file, path, false, START, 1 << 20);
     for &at in old {
         walk.skip_to(at)?;
         write(walk.next(end)?)?;
@@ -762,7 +779,7 @@ pub fn swap(dir: &Path, key: &[u8], old: &[u8], new: &[u8]) -> Result<Option<u64
         return Ok(None);
     }
     w.settle(&folder)?;
-    w.write(&folder, data, now, [Change::Put(key, new)]).map(Some)
+    w.write(&folder, data, now, [Change::Put(key, new)], false).map(Some)
 }
 
 /// Changes a store. It holds the lock only while it works, not between two calls.
@@ -790,26 +807,37 @@ impl Writer {
         Ok(w)
     }
 
-    /// Carries out the changes, all or none, and returns the number of the last write.
+    /// Carries out the changes one after the other, and returns the number of the last write. If it is
+    /// stopped, all are there or none, but after damage `repair` may find some of them.
     pub fn change<'a>(&mut self, changes: impl IntoIterator<Item = Change<'a>, IntoIter: Clone>) -> Result<u64> {
         let folder = self.lock()?;
         let data = self.take_current(&folder)?;
-        self.write(&folder, data, clock::now(), changes)
+        self.write(&folder, data, clock::now(), changes, true)
     }
 
-    /// The same, when the folder is locked and its data file is checked.
+    /// The same, but never will there be only some of them.
+    pub fn batch<'a>(&mut self, changes: impl IntoIterator<Item = Change<'a>, IntoIter: Clone>) -> Result<u64> {
+        let folder = self.lock()?;
+        let data = self.take_current(&folder)?;
+        self.write(&folder, data, clock::now(), changes, false)
+    }
+
+    /// Both of these, when the folder is locked and its data file is checked.
     fn write<'a>(
         &mut self,
         folder: &File,
         mut data: Data,
         now: u64,
         changes: impl IntoIterator<Item = Change<'a>, IntoIter: Clone>,
+        each: bool,
     ) -> Result<u64> {
-        let records = changes.into_iter().map(|c| c.record(now));
+        let changes = changes.into_iter();
+        let each = (each && changes.clone().nth(1).is_some()).then_some(Record::EACH);
+        let records = each.into_iter().chain(changes.map(|c| c.record(now)));
         let (mut count, mut end) = (0, data.head.end);
         for record in records.clone() {
             data.live.apply(&record, end);
-            count += 1;
+            count += record.is_write() as u64;
             end += record.size();
         }
         let too_big = LOG + TIMES * data.live.bytes(now) + SPARE;

@@ -6,8 +6,8 @@ use super::*;
 struct Sample {
     dir: TempDir,
     good: Vec<u8>,
-    /// The state after each write that is a part of its own in the file, and how long the file was then.
-    /// The first one is the base.
+    /// The state after each write, and where that ends in the file. The first one is the base, and after
+    /// a `load` of several lines there is one more with the end of them all.
     states: Vec<(usize, State)>,
 }
 
@@ -33,16 +33,33 @@ fn sample(compact: bool) -> Sample {
     let mut states = vec![now()];
     for i in 0..6u8 {
         let value = [b'0' + i; 5];
+        w.try_again_at = u64::MAX; // it stays as it is, with each write in it
         match i {
-            1 => w.change([Change::Put(b"b", &value), Change::Del(b"a"), Change::PutFor(b"c", &value, 99)]),
-            2 => Writer::open(dir.path()).unwrap().change([Change::PutFor(b"a", &value, 9)]),
+            1 => w.batch([Change::Put(b"b", &value), Change::Del(b"a"), Change::PutFor(b"c", &value, 99)]),
+            2 => w.change([Change::PutFor(b"a", &value, 9)]),
+            3 => {
+                let lines =
+                    [Op::Put(b"l".into(), value.into()), Op::Del(b"b".into()), Op::Put(b"l".into(), b"".into())];
+                let (len, before) = now();
+                let mut end = len as u64 + Record::EACH.size();
+                for (i, line) in changes(&lines).into_iter().enumerate() {
+                    end += line.record(0).size();
+                    states.push((end as usize, expected(&before, &Task::Write(lines[..=i].to_vec()))));
+                }
+                w.change(changes(&lines))
+            }
             _ => w.change([Change::Put(b"a", &value)]),
         }
         .unwrap();
         states.push(now());
     }
     let good = fs::read(dir.path().join(NAME)).unwrap();
+    assert!(states.is_sorted_by_key(|(len, _)| *len) && states.last().unwrap().0 == good.len());
     Sample { dir, good, states }
+}
+
+fn head_at(bytes: &[u8], at: usize) -> Head {
+    Head::parse(bytes[at..][..SLOT].try_into().unwrap()).unwrap()
 }
 
 /// As the program made them before there was a `repair`.
@@ -50,6 +67,18 @@ fn without_base(bytes: &mut [u8]) {
     for slot in 0..2 {
         bytes[slot * BLOCK + BASE..][..SLOT].fill(0);
     }
+}
+
+/// The same if this may be too much for a file from before there was a `repair`. Says whether it was.
+fn check_old(s: &Sample, bad: &[u8], start: usize, what: &str) -> bool {
+    let (path, expected) = (s.dir.path().join(NAME), s.before(start));
+    // It says only in its first two writes where they begin.
+    let expected = expected.filter(|_| {
+        fs::write(&path, bad).unwrap();
+        start < LOG as usize || start >= s.states[1].0 || repair::left_of(&File::open(&path).unwrap(), &path).is_ok()
+    });
+    check(s, bad, expected, what);
+    expected.is_none() && s.before(start).is_some()
 }
 
 /// Repairs a store with these bytes, and checks all but the message, which it returns.
@@ -89,33 +118,44 @@ fn all_places(compact: bool, old: bool) {
     if old {
         without_base(&mut s.good);
     }
-    let log = LOG as usize;
+    let (log, first) = (LOG as usize, s.states[1].0 - s.states[0].0);
+    let mut hopeless = [0; 3];
+    let mut check = |i: usize, bad: &[u8], start: usize, what: &str| {
+        let what = format!("{compact} {old} {what}");
+        if old {
+            hopeless[i] += check_old(&s, bad, start, &what) as usize;
+        } else {
+            super::repairing::check(&s, bad, s.before(start), &what);
+        }
+    };
     for i in 0..s.good.len() {
         let in_use = i >= log || i % (BLOCK / 2) < SLOT + 2;
         for bit in if in_use { &[1, 128, 255][..] } else { &[] } {
             let mut bad = s.good.clone();
             bad[i] ^= bit;
-            check(&s, &bad, s.before(i), &format!("{compact} {old} byte {i} ^ {bit}"));
+            check(0, &bad, i, &format!("byte {i} ^ {bit}"));
         }
     }
     for len in log..s.good.len() {
-        // Nothing says any more where the base of an old file ended, unless there is another write.
-        let hopeless = old && len < s.states[1].0 - SUM;
-        check(&s, &s.good[..len], s.before(len).filter(|_| !hopeless), &format!("{compact} {old} cut to {len}"));
+        check(1, &s.good[..len], len, &format!("cut to {len}"));
     }
     for start in 0..s.good.len() {
         for len in [16, 40, 200, 4096] {
             let mut bad = s.good.clone();
             let end = s.good.len().min(start + len);
             bad[start..end].fill(0);
-            if bad == s.good || start < log && end > log {
-                continue;
+            if bad != s.good && (start >= log || end <= log) {
+                check(2, &bad, start, &format!("zeros from {start} to {end}"));
             }
-            // The same here, if the hole goes over the first two marks.
-            let hopeless = old && start >= log && start < s.states[1].0 - SUM && end > s.states[2].0 - SUM - SLOT;
-            let expected = s.before(start).filter(|_| !hopeless);
-            check(&s, &bad, expected, &format!("{compact} {old} zeros from {start} to {end}"));
         }
+    }
+    // Of an old file: when the lengths of a record or of its `COMMIT`, or the sums behind them are damaged,
+    // when it is cut there, or when the hole is too big.
+    if old {
+        assert!(hopeless[0] <= 3 * 2 * (6 + SUM) && hopeless[1] <= first && hopeless[2] <= 4 * first, "{hopeless:?}");
+        assert!(hopeless[0] > 0 && hopeless[1] > 0 && hopeless[2] > 0, "{hopeless:?}");
+    } else {
+        assert_eq!(hopeless, [0; 3]);
     }
 }
 
@@ -128,10 +168,18 @@ fn it_says_what_is_lost() {
     };
     let mut bad = s.good.clone();
     bad[s.states[2].0 + 9] ^= 1;
-    assert!(message(&bad, 4).starts_with("the writes after 4 are lost. The last one was 8. The damaged file is "));
+    assert!(message(&bad, 4).starts_with("the writes after 4 are lost. The last one was 10. The damaged file is "));
     bad = s.good.clone();
     bad[9] ^= 1;
-    assert!(message(&bad, 8).starts_with("no write is lost as far as the file shows. The last one is 8."));
+    assert!(message(&bad, 10).starts_with("no write is lost as far as the file shows. The last one is 10."));
+    // The newer slot is broken, so nobody knows for sure which write was the last one.
+    let newer = if head_at(&s.good, 0).n == 10 { 0 } else { BLOCK };
+    bad = s.good.clone();
+    bad[newer + 9] ^= 1;
+    bad[s.states[2].0 + 9] ^= 1;
+    assert!(message(&bad, 4).starts_with("the writes after 4 are lost. The last one was at least 9. "));
+    bad = s.good.clone();
+    bad[9] ^= 1;
     bad[LOG as usize + 9] ^= 1;
     bad[BLOCK + 9] ^= 1;
     assert!(message(&bad, 0).starts_with("what was written after 0 is lost, and it can't be read how much"));
@@ -148,11 +196,7 @@ fn a_store_that_is_fine_stays_as_it_is() {
     fs::write(s.dir.path().join(UNFINISHED), b"minikv").unwrap();
     // A write that was cut while it was confirmed is no damage, and neither is one that never was.
     let mut cut = s.good.clone();
-    let slot = if Head::parse(cut[..SLOT].try_into().unwrap()).unwrap().n == s.states.last().unwrap().1 .0 {
-        0
-    } else {
-        BLOCK
-    };
+    let slot = if head_at(&cut, 0).n == s.states.last().unwrap().1 .0 { 0 } else { BLOCK };
     let old_slot = cut.len() - SUM - SLOT;
     cut.copy_within(old_slot + 20..old_slot + SLOT, slot + 20);
     let more = [&s.good[..], b"never confirmed"].concat();
@@ -308,4 +352,61 @@ fn a_copy_of_the_store_in_a_value() {
         assert_eq!(repair(dir.path()).unwrap().0, 3);
         assert_eq!(state(dir.path()).unwrap(), expected);
     }
+}
+
+/// The copy is of another store. Neither its number nor its base may count here.
+#[test]
+fn a_copy_of_another_store_in_a_value() {
+    let other = temp();
+    let mut w = Writer::open(other.path()).unwrap();
+    w.change([Change::Del(b"a")]).unwrap();
+    w.compact().unwrap();
+    let copy = fs::read(other.path().join(NAME)).unwrap();
+    for (old, compact) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = temp();
+        let path = dir.path().join(NAME);
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.change([Change::Put(b"k1", b"value1"), Change::Put(b"k2", b"value2")]).unwrap();
+        if compact {
+            w.compact().unwrap();
+        }
+        w.change([Change::Put(b"backup", &copy)]).unwrap();
+        w.change([Change::Put(b"backup", &copy)]).unwrap();
+        w.change([Change::Put(b"backup", &copy)]).unwrap();
+        let mut bad = fs::read(&path).unwrap();
+        if old {
+            without_base(&mut bad);
+        }
+        let i = bad.windows(6).position(|b| b == b"value1").unwrap();
+        bad[i] ^= 1;
+        fs::write(&path, &bad).unwrap();
+        if compact {
+            assert!(repair(dir.path()).is_err() && fs::read(&path).unwrap() == bad);
+        } else {
+            assert_eq!(repair(dir.path()).unwrap().0, 0);
+        }
+    }
+}
+
+/// The good lines of a `load` before a bad one stay, and the log is as usual again behind them.
+#[test]
+fn a_repaired_load_goes_on() {
+    let dir = temp();
+    let path = dir.path().join(NAME);
+    let change = |damage: &[u8], together: bool| {
+        let mut w = Writer::open(dir.path()).unwrap();
+        let changes = [Change::Put(b"a", b"one"), Change::Put(b"b", b"two"), Change::Put(b"c", b"three")];
+        if together { w.batch(changes) } else { w.change(changes) }.unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let i = bytes.windows(damage.len()).rposition(|b| b == damage).unwrap();
+        bytes[i] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        repair(dir.path()).unwrap().0
+    };
+    assert_eq!(change(b"three", false), 2);
+    assert_eq!(change(b"two", false), 3);
+    assert_eq!(change(b"three", true), 3);
+    assert_eq!(change(b"one", false), 3);
+    assert_eq!(change(b"three", false), 5);
+    assert_eq!(state(dir.path()).unwrap().1.len(), 2);
 }

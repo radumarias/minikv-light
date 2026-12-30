@@ -343,7 +343,7 @@ fn batch(dir: &Path) -> Result<(), Stop> {
         }
     }
     let changes = lines(&buf).map(|line| parse_change(line).expect("each line was checked"));
-    let n = Writer::open(dir)?.change(changes)?;
+    let n = Writer::open(dir)?.batch(changes)?;
     say_ok(n..=n)
 }
 

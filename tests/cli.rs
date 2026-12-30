@@ -874,6 +874,19 @@ fn repair_when_not_even_the_first_write_is_left() {
     says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
 }
 
+/// Each line of a `load` is a write of its own, also if many of them were made safe together.
+#[test]
+fn repair_keeps_the_lines_before_the_damage() {
+    let (_top, dir) = store();
+    let lines: String = (1..=10).map(|i| format!("put k{i} value{i}\n")).collect();
+    says(&load(&dir, lines.as_bytes()), 0, oks(1..=10));
+    damage(&dir, "value7");
+    repairs(&dir, 6, "the writes after 6 are lost. The last one was 10.");
+    let list: String = (1..=6).map(|i| format!("k{i}\tvalue{i}\n")).collect();
+    says(&run(&dir, &["scan"]), 0, list);
+    says(&run(&dir, &["put", "k7", ""]), 0, "ok 7\n");
+}
+
 /// A `load` that waits for its next line meanwhile goes on in the repaired store.
 #[test]
 fn repair_while_a_load_waits() {
