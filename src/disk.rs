@@ -10,11 +10,20 @@ use std::path::Path;
 pub fn create(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
     #[cfg(test)]
-    if let Err(e) = trace::step(&file, trace::Step::Create) {
+    if let Err(e) = trace::step(&file, trace::Step::Create(trace::name(path))) {
         fs::remove_file(path)?;
         return Err(e);
     }
     Ok(file)
+}
+
+/// The only thing here that changes nothing. The tests can make a part of the disk unreadable.
+pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    #[cfg(test)]
+    if trace::UNREADABLE.get().is_some_and(|bad| (at..at + buf.len() as u64).contains(&bad)) {
+        return Err(io::Error::from_raw_os_error(5)); // input/output error
+    }
+    file.read_at(buf, at)
 }
 
 pub fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
@@ -49,8 +58,15 @@ pub fn sync_dir(dir: &File) -> io::Result<()> {
 /// Gives `file`, which is at `from`, the name `to`.
 pub fn rename(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
-    trace::step(_file, trace::Step::Rename)?;
+    trace::step(_file, trace::Step::Rename(trace::name(from), trace::name(to)))?;
     fs::rename(from, to)
+}
+
+/// Gives it one more name, which mustn't be there yet. Not all file systems can do that.
+pub fn link(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace::step(_file, trace::Step::Link(trace::name(to)))?;
+    fs::hard_link(from, to)
 }
 
 #[cfg(test)]
@@ -59,14 +75,20 @@ pub mod trace {
     use std::fs::File;
     use std::io;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     #[derive(Clone, Debug)]
     pub enum Step {
-        Create,
+        Create(String),
         Write(u64, Vec<u8>),
         SetLen(u64),
         Sync,
-        Rename,
+        Rename(String, String),
+        Link(String),
+    }
+
+    pub fn name(path: &Path) -> String {
+        path.file_name().unwrap().to_str().unwrap().into()
     }
 
     #[derive(Default)]
@@ -78,6 +100,9 @@ pub mod trace {
     }
 
     thread_local!(static TRACE: RefCell<Trace> = RefCell::default());
+
+    // The place of a byte, in any file.
+    thread_local!(pub static UNREADABLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
 
     /// Starts anew. The step with the number `fail_at` will fail.
     pub fn start(fail_at: Option<usize>) {

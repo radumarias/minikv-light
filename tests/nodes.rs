@@ -564,7 +564,15 @@ fn the_folder_of_a_node() {
         assert_eq!(out.status.code() == Some(3), !out.stderr.is_empty());
         out.status.code().unwrap()
     };
-    let writes = [&["put", "a", "1"][..], &["del", "a"], &["load"], &["batch"], &["compact"], &["swap", "a", "1", "2"]];
+    let writes = [
+        &["put", "a", "1"][..],
+        &["del", "a"],
+        &["load"],
+        &["batch"],
+        &["compact"],
+        &["repair"],
+        &["swap", "a", "1", "2"],
+    ];
     assert_eq!(g.ask_all(&[0], "put a 1"), "ok 1");
     assert_eq!(g.ask_all(&[0], "put apple 1"), "ok 2");
     for args in writes.into_iter().chain([&["get", "a"][..], &["scan"]]) {

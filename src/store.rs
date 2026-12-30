@@ -1,10 +1,16 @@
 //! The store: one file, `minikv.data`, that only grows at its end until `compact`.
 //!
 //! ```text
-//! 0     slot 0, then zeros     a slot: magic, N, end of the log, sum of the log, sum of the slot
-//! 4096  slot 1, then zeros
-//! 8192  the log: records       a record: kind, key length, value length, key, value, sum
+//! 0     slot 0      a slot: magic, N, end of the log, sum of the log, sum of the slot
+//! 2048  the base    made like a slot, and never changed
+//! 4096  slot 1
+//! 6144  the base once more
+//! 8192  the log     records: kind, key length, value length, key, value, sum
 //! ```
+//!
+//! Between them are zeros. The base says what the slots said when the file was new: up to there
+//! the log is what was left when the store was made small, and behind that are single writes. Only
+//! `repair.rs` needs to know. Files from before there was a `repair` have zeros there.
 //!
 //! In a record with an end, the value starts with the time of that end. When the end
 //! comes, nothing is written: whoever reads leaves the key out, and `compact` drops it.
@@ -58,10 +64,14 @@ pub const NAME: &str = "minikv.data";
 pub const NODE_NAME: &str = "minikv.node";
 /// A new file that hasn't got its name yet. It may be left over after a stop.
 const UNFINISHED: &str = "minikv.data.unfinished";
+/// The same, if it is from `repair`.
+const REPAIRING: &str = "minikv.data.repairing";
 
 const MAGIC: &[u8; 8] = b"minikv\x001";
 const BLOCK: usize = 4096;
 const SLOT: usize = 40;
+/// Where the base is, counted from the start of each slot.
+const BASE: usize = BLOCK / 2;
 const LOG: u64 = 2 * BLOCK as u64;
 
 const PUT: u8 = 1;
@@ -209,7 +219,7 @@ struct ReadAt<'a> {
 
 impl Read for ReadAt<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read_at(buf, self.at)?;
+        let n = disk::read_at(self.file, buf, self.at)?;
         self.at += n as u64;
         Ok(n)
     }
@@ -257,10 +267,16 @@ impl<'a> Walk<'a> {
 
     /// The next record, which has to end at `end` or before.
     pub fn next(&mut self, end: u64) -> Result<Record<'_>> {
+        let (at, path) = (self.place.at, self.path);
+        let record = self.next_if_good(end)?;
+        record.ok_or_else(|| damaged(path, format!("the record at byte {at} isn't what was written")))
+    }
+
+    /// The same, but None if it isn't what was written. An error is only that the disk can't be read.
+    fn next_if_good(&mut self, end: u64) -> Result<Option<Record<'_>>> {
         let at = self.place.at;
-        let bad = || damaged(self.path, format!("the record at byte {at} isn't what was written"));
         if end - at < (FRONT + SUM) as u64 {
-            return Err(bad());
+            return Ok(None);
         }
         let mut front = [0; FRONT];
         self.from.read_exact(&mut front).doing("read", self.path)?;
@@ -286,13 +302,13 @@ impl<'a> Walk<'a> {
         let body = key + value;
         let size = (FRONT + body + SUM) as u64;
         if !sizes_fit || size > end - at {
-            return Err(bad());
+            return Ok(None);
         }
         self.buf.resize(body + SUM, 0);
         self.from.read_exact(&mut self.buf).doing("read", self.path)?;
         let sum = crc::update(crc::update(self.place.before, &front), &self.buf[..body]);
         if sum.to_le_bytes() != self.buf[body..] {
-            return Err(bad());
+            return Ok(None);
         }
         self.place = Place { at: at + size, before: sum };
         let (key, mut value) = self.buf[..body].split_at(key);
@@ -301,7 +317,7 @@ impl<'a> Walk<'a> {
             let (time, rest) = value.split_at(END);
             (end, value) = (u64::from_le_bytes(time.try_into().unwrap()), rest);
         }
-        Ok(Record { kind, key, value, end })
+        Ok(Some(Record { kind, key, value, end }))
     }
 }
 
@@ -522,8 +538,7 @@ impl Data {
     }
 
     pub fn is_at(&self, path: &Path) -> io::Result<bool> {
-        let (mine, there) = (self.file.metadata()?, fs::metadata(path)?);
-        Ok((mine.dev(), mine.ino()) == (there.dev(), there.ino()))
+        same_file(&self.file, path)
     }
 
     fn write_slot(&mut self, slot: usize) -> io::Result<()> {
@@ -584,13 +599,23 @@ impl Data {
     }
 }
 
-/// The two slots, and whether there are only zeros behind each.
+/// Is it this file that has that name?
+fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    let (mine, there) = (file.metadata()?, fs::metadata(path)?);
+    Ok((mine.dev(), mine.ino()) == (there.dev(), there.ino()))
+}
+
+/// The two slots, and whether the rest is right: only zeros, but for the base.
 fn read_slots(file: &File) -> io::Result<([[u8; SLOT]; 2], bool)> {
     let mut start = [0; LOG as usize];
     file.read_exact_at(&mut start, 0)?;
     let slot = |i: usize| start[i * BLOCK..][..SLOT].try_into().unwrap();
-    let zeros = |i: usize| start[i * BLOCK + SLOT..(i + 1) * BLOCK].iter().all(|b| *b == 0);
-    Ok(([slot(0), slot(1)], zeros(0) && zeros(1)))
+    let rest = |i: usize| &start[i * BLOCK + SLOT..(i + 1) * BLOCK];
+    let (before, other) = rest(0).split_at(BASE - SLOT);
+    let (base, behind) = other.split_at(SLOT);
+    let zeros = |bytes: &[u8]| bytes.iter().all(|b| *b == 0);
+    let base_fits = zeros(base) || Head::parse(base.try_into().unwrap()).is_some();
+    Ok(([slot(0), slot(1)], rest(0) == rest(1) && zeros(before) && zeros(behind) && base_fits))
 }
 
 /// The folder, locked until this is dropped. None if there is no such folder.
@@ -716,7 +741,7 @@ pub fn there(path: &Path) -> Result<bool> {
 pub fn make_node_file(dir: &Path, folder: &File, state: Record) -> Result<()> {
     let w = Writer { dir: dir.into(), path: dir.join(NODE_NAME), data: None, try_again_at: 0 };
     sync_folders_above(dir)?;
-    w.replace(folder, 1, None, false, |write| write(state))
+    w.replace(folder, New { n: 1, ..New::default() }, |write| write(state))
 }
 
 /// Gives the key a new value, but only if it has the old one, and returns the number of that write.
@@ -760,7 +785,7 @@ impl Writer {
             w.settle(&folder)?;
         } else {
             sync_folders_above(dir)?;
-            w.replace(&folder, 0, None, false, |_| Ok(()))?;
+            w.replace(&folder, New::default(), |_| Ok(()))?;
         }
         Ok(w)
     }
@@ -793,7 +818,8 @@ impl Writer {
             disk::sync(&data.file).doing("write", &self.path)?;
         } else if end > too_big.max(self.try_again_at) {
             let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, records.clone(), now, write);
-            match self.replace(folder, data.head.n + count, Some(&data.file), true, fill) {
+            let new = New { n: data.head.n + count, old: Some(&data.file), unnoticed: true, base: None };
+            match self.replace(folder, new, fill) {
                 Ok(()) => return Ok(data.head.n + count),
                 Err(_) if data.is_at(&self.path).unwrap_or(false) => {
                     self.try_again_at = end + end / 4;
@@ -817,7 +843,7 @@ impl Writer {
         let none = std::iter::empty();
         let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, none, clock::now(), write);
         self.data = None;
-        self.replace(&folder, n, Some(&data.file), false, fill)?;
+        self.replace(&folder, New { n, old: Some(&data.file), ..New::default() }, fill)?;
         Ok(n)
     }
 
@@ -860,59 +886,56 @@ impl Writer {
     fn settle(&self, folder: &File) -> Result<()> {
         // It may have stopped between giving a new file its name and making that safe.
         disk::sync_dir(folder).doing("write to", &self.dir)?;
-        self.remove_unfinished();
+        self.remove_left_over(UNFINISHED);
+        self.remove_left_over(REPAIRING);
         Ok(())
     }
 
-    /// Takes a left over new file away, but only if it looks like one of ours.
-    fn remove_unfinished(&self) {
-        let path = self.dir.join(UNFINISHED);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            return;
-        }
-        let mut start = Vec::new();
-        let read = File::open(&path).and_then(|f| f.take(8).read_to_end(&mut start));
-        // It may have been cut anywhere, and then there are zeros or nothing.
-        let ours = |cut: usize| start[..cut] == MAGIC[..cut] && start[cut..].iter().all(|b| *b == 0);
-        if read.is_ok() && (0..=start.len()).any(ours) {
+    /// Takes a left over new file away, but only if it is one of ours.
+    fn remove_left_over(&self, name: &str) {
+        let path = self.dir.join(name);
+        if looks_like_ours(&path) {
             let _ = fs::remove_file(&path);
         }
     }
 
-    /// Writes a new data file and puts it in place of the old one in one step. If
-    /// `unnoticed`, only if the new one belongs to the same people and is in the same place.
-    fn replace(&self, folder: &File, n: u64, old: Option<&File>, unnoticed: bool, fill: impl Fill) -> Result<()> {
-        if unnoticed && !fs::symlink_metadata(&self.path).doing("read", &self.path)?.is_file() {
+    /// Writes a new data file and puts it in place of the old one in one step.
+    fn replace(&self, folder: &File, new: New, fill: impl Fill) -> Result<()> {
+        if new.unnoticed && !fs::symlink_metadata(&self.path).doing("read", &self.path)?.is_file() {
             return Err(Trouble(format!("{} is a link", self.path.display())));
         }
-        self.remove_unfinished();
-        let path = self.dir.join(UNFINISHED);
-        let file = disk::create(&path).doing("make", &path)?;
-        let written = self
-            .write_new(&file, &path, n, old, unnoticed, fill)
-            .and_then(|()| disk::rename(&file, &path, &self.path).doing("write", &self.path));
-        if written.is_err() {
-            let _ = fs::remove_file(&path);
-        }
-        written?;
+        let file = self.make(UNFINISHED, new, fill)?;
+        self.put_in_place(&file, UNFINISHED)?;
         disk::sync_dir(folder).doing("write to", &self.dir)
     }
 
-    fn write_new(
-        &self,
-        file: &File,
-        path: &Path,
-        n: u64,
-        old: Option<&File>,
-        unnoticed: bool,
-        fill: impl Fill,
-    ) -> Result<()> {
-        if let Some(old) = old {
+    /// Makes a data file with this name, or nothing.
+    fn make(&self, name: &str, new: New, fill: impl Fill) -> Result<File> {
+        self.remove_left_over(name);
+        let path = self.dir.join(name);
+        let file = disk::create(&path).doing("make", &path)?;
+        if let Err(e) = self.write_new(&file, &path, new, fill) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    /// Makes the file with this name the data file, or takes it away if that can't be done.
+    fn put_in_place(&self, file: &File, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        disk::rename(file, &path, &self.path).doing("write", &self.path).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })
+    }
+
+    fn write_new(&self, file: &File, path: &Path, new: New, fill: impl Fill) -> Result<()> {
+        if let Some(old) = new.old {
             let meta = old.metadata().doing("read", &self.path)?;
             // Only root always may do both of these.
             let owner = fchown(file, Some(meta.uid()), Some(meta.gid()));
             let rights = rights::copy(old, file);
-            if unnoticed {
+            if new.unnoticed {
                 owner.and(rights).doing("give the old owner and rights to", path)?;
             }
             file.set_permissions(meta.permissions()).doing("write", path)?;
@@ -930,13 +953,41 @@ impl Writer {
             Ok(())
         })?;
         disk::write_at(file, &bytes, at).doing("write", path)?;
-        let head = Head { n, end: at + bytes.len() as u64, sum };
+        let head = Head { n: new.n, end: at + bytes.len() as u64, sum };
+        let mut start = [0; BASE + SLOT];
+        start[..SLOT].copy_from_slice(&head.bytes());
+        start[BASE..].copy_from_slice(&new.base.unwrap_or(head).bytes());
         for slot in 0..2 {
-            disk::write_at(file, &head.bytes(), slot * BLOCK as u64).doing("write", path)?;
+            disk::write_at(file, &start, slot * BLOCK as u64).doing("write", path)?;
             disk::sync(file).doing("write", path)?;
         }
         Ok(())
     }
+}
+
+/// What a new data file is made for.
+#[derive(Default)]
+struct New<'a> {
+    /// The number of its last write.
+    n: u64,
+    /// The file whose place it takes, and whose owner and rights it gets.
+    old: Option<&'a File>,
+    /// Only if it belongs to the same people and is in the same place.
+    unnoticed: bool,
+    /// Its base, if there are single writes in it already.
+    base: Option<Head>,
+}
+
+/// Is this a new data file that was left over after a stop?
+fn looks_like_ours(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut start = Vec::new();
+    let read = File::open(path).and_then(|f| f.take(8).read_to_end(&mut start));
+    // It may have been cut anywhere, and then there are zeros or nothing.
+    let ours = |cut: usize| start[..cut] == MAGIC[..cut] && start[cut..].iter().all(|b| *b == 0);
+    read.is_ok() && (0..=start.len()).any(ours)
 }
 
 /// Hands over the records for a new file, one after the other.
@@ -959,6 +1010,10 @@ fn sync_folders_above(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "repair.rs"]
+mod repair;
+pub use repair::repair;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

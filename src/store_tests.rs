@@ -106,7 +106,7 @@ fn power_goes_at_any_moment() {
                 let after = expected(&states.last().unwrap().1, &task);
                 let step = trace::steps().len();
                 assert_eq!(carry_out(&mut w, &task).unwrap(), after.0);
-                let renamed = trace::steps()[step..].iter().any(|(_, s)| matches!(s, Step::Rename));
+                let renamed = trace::steps()[step..].iter().any(|(_, s)| matches!(s, Step::Rename(..)));
                 tidied += (renamed && matches!(task, Task::Write(_))) as u32;
                 states.push((trace::steps().len(), after));
             }
@@ -143,17 +143,16 @@ fn power_goes_at_any_moment() {
 /// What may be on the disk when the power goes after these steps: of all that wasn't
 /// synced any part may be there. Of 512 bytes the front may be new and the rest old.
 fn image(rng: &mut StdRng, steps: &[(u64, Step)], main: Option<(u64, Vec<u8>)>, folder: u64, to: &Path) {
-    let mut name = main.as_ref().map(|m| m.0);
+    let mut names: BTreeMap<String, u64> = main.iter().map(|m| (NAME.into(), m.0)).collect();
     let mut files = BTreeMap::from_iter(main);
-    let mut unfinished = None;
     for (i, (inode, step)) in steps.iter().enumerate() {
-        let of = if matches!(step, Step::Rename) { folder } else { *inode };
+        let of = if matches!(step, Step::Rename(..) | Step::Link(_)) { folder } else { *inode };
         let safe = steps[i..].iter().any(|(f, s)| *f == of && matches!(s, Step::Sync));
         let file = files.entry(*inode).or_default();
         match step {
-            Step::Create => {
+            Step::Create(name) => {
                 file.clear(); // the number may have been that of an older file
-                unfinished = Some(*inode);
+                names.insert(name.clone(), *inode);
             }
             Step::SetLen(len) if safe || rng.random() => file.resize(*len as usize, 0),
             Step::Write(at, bytes) => {
@@ -167,15 +166,16 @@ fn image(rng: &mut StdRng, steps: &[(u64, Step)], main: Option<(u64, Vec<u8>)>, 
                     }
                 }
             }
-            Step::Rename if safe || rng.random() => name = Some(*inode),
+            Step::Rename(from, to) if safe || rng.random() => {
+                names.remove(from);
+                names.insert(to.clone(), *inode);
+            }
+            Step::Link(name) if safe || rng.random() => drop(names.insert(name.clone(), *inode)),
             _ => {}
         }
     }
-    if let Some(name) = name {
-        fs::write(to.join(NAME), &files[&name]).unwrap();
-    }
-    if let Some(other) = unfinished.filter(|u| Some(*u) != name) {
-        fs::write(to.join(UNFINISHED), &files[&other]).unwrap();
+    for (name, inode) in names {
+        fs::write(to.join(name), &files[&inode]).unwrap();
     }
 }
 
@@ -312,7 +312,7 @@ fn every_changed_byte_is_noticed() {
     for dir in small_stores() {
         let good = fs::read(dir.path().join(NAME)).unwrap();
         for i in 0..good.len() {
-            let in_use = i >= LOG as usize || i % BLOCK < SLOT + 8;
+            let in_use = i >= LOG as usize || i % BASE < SLOT + 8;
             let bits = if in_use { &[1, 2, 4, 8, 16, 32, 64, 128, 255][..] } else { &[1] };
             for bit in bits {
                 let mut bad = good.clone();
@@ -579,7 +579,7 @@ fn a_write_works_also_if_tidying_fails() {
             break;
         }
         // Only when the new file has its name already, it's too late for another way.
-        let renamed = steps[..fail_at].iter().any(|(_, s)| matches!(s, Step::Rename));
+        let renamed = steps[..fail_at].iter().any(|(_, s)| matches!(s, Step::Rename(..)));
         assert_eq!(result.is_err(), renamed);
         if !renamed {
             fell_back += 1;
@@ -626,3 +626,6 @@ fn rights_for_single_people_stay() {
         assert_eq!((rights::acl(&open()), open().metadata().unwrap().mode()), (acl, mode));
     }
 }
+
+#[path = "repair_tests.rs"]
+mod repairing;

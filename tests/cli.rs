@@ -82,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 34] = [
+    let wrong: [&[&str]; 35] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -116,6 +116,7 @@ fn typed_wrong() {
         &["scan", "a"],
         &["compact", "a"],
         &["batch", "a"],
+        &["repair", "a"],
         &["nonsense"],
     ];
     for args in wrong {
@@ -132,12 +133,14 @@ fn no_store_yet() {
     says(&run(&dir, &["get", "a"]), 1, "");
     says(&run(&dir, &["scan"]), 0, "");
     says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
+    says(&run(&dir, &["repair"]), 3, "");
     assert!(!dir.exists());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("notes.txt"), "mine").unwrap();
     says(&run(&dir, &["get", "a"]), 1, "");
     says(&run(&dir, &["scan"]), 0, "");
     says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
+    says(&run(&dir, &["repair"]), 3, "");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
     says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
@@ -155,7 +158,9 @@ fn the_folder_is_a_file() {
     let (_top, path) = store();
     fs::write(&path, "mine").unwrap();
     let swap = &["swap", "a", "1", "2"];
-    for args in [&["put", "a", "1"][..], swap, &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"]] {
+    for args in
+        [&["put", "a", "1"][..], swap, &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"], &["repair"]]
+    {
         says(&run(&path, args), 3, "");
     }
     assert_eq!(fs::read(&path).unwrap(), b"mine");
@@ -792,4 +797,102 @@ fn tidying_many_keys_is_quick() {
     });
     let best = times.fold(f64::MAX, f64::min);
     assert!(best < 4.5, "{best} times as long");
+}
+
+/// Changes one byte of the last place where this text is in the file.
+fn damage(dir: &Path, text: &str) -> Vec<u8> {
+    let mut bytes = fs::read(dir.join(DATA)).unwrap();
+    let i = bytes.windows(text.len()).rposition(|w| w == text.as_bytes()).unwrap();
+    bytes[i] ^= 1;
+    fs::write(dir.join(DATA), &bytes).unwrap();
+    bytes
+}
+
+/// It says `ok`, and on stderr what was lost.
+#[track_caller]
+fn repairs(dir: &Path, n: u64, lost: &str) {
+    let out = run(dir, &["repair"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        (out.status.code(), String::from_utf8_lossy(&out.stdout)),
+        (Some(0), format!("ok {n}\n").into()),
+        "{err}"
+    );
+    assert!(err.starts_with(&format!("minikv: {lost}")) && err.lines().count() == 1, "{err}");
+}
+
+#[test]
+fn repair_brings_back_what_was_before_the_damage() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_top, dir) = store();
+    for i in 1..=10 {
+        says(&run(&dir, &["put", &format!("k{i}"), &format!("value{i}")]), 0, format!("ok {i}\n"));
+    }
+    fs::set_permissions(dir.join(DATA), fs::Permissions::from_mode(0o600)).unwrap();
+    says(&run(&dir, &["repair"]), 0, "ok 10\n");
+    let first = damage(&dir, "value7");
+    says(&run(&dir, &["get", "k1"]), 3, "");
+    repairs(&dir, 6, "the writes after 6 are lost. The last one was 10. The damaged file is ");
+    let list: String = (1..=6).map(|i| format!("k{i}\tvalue{i}\n")).collect();
+    says(&run(&dir, &["scan"]), 0, &list);
+    says(&run(&dir, &["put", "k7", "again"]), 0, "ok 7\n");
+    assert_eq!(fs::metadata(dir.join(DATA)).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A batch is one thing, and what the first repair has put away stays.
+    says(&batch(&dir, b"put a one\nput b two\ndel k1\n"), 0, "ok 10\n");
+    let second = damage(&dir, "two");
+    repairs(&dir, 7, "the writes after 7 are lost. The last one was 10.");
+    says(&run(&dir, &["scan"]), 0, format!("{list}k7\tagain\n"));
+
+    // What `compact` has left is one thing too, and without it nothing can be brought back.
+    says(&run(&dir, &["compact"]), 0, "ok 7\n");
+    says(&run(&dir, &["put", "last", "one"]), 0, "ok 8\n");
+    damage(&dir, "lastone");
+    repairs(&dir, 7, "the writes after 7 are lost. The last one was 8.");
+    let bad = damage(&dir, "value3");
+    let out = run(&dir, &["repair"]);
+    says(&out, 3, "");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no moment can be brought back for sure"));
+    assert!(fs::read(dir.join(DATA)).unwrap() == bad);
+    assert!(fs::read(dir.join("minikv.data.damaged-1")).unwrap() == first);
+    assert!(fs::read(dir.join("minikv.data.damaged-2")).unwrap() == second);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+}
+
+#[test]
+fn repair_when_not_even_the_first_write_is_left() {
+    let (_top, dir) = store();
+    says(&load(&dir, &b"put a 1\n".repeat(1000)), 0, oks(1..=1000));
+    for i in 0..10 {
+        run(&dir, &["put", "a", &format!("{i}")]);
+    }
+    let mut bytes = fs::read(dir.join(DATA)).unwrap();
+    bytes[8192..12288].fill(0);
+    fs::write(dir.join(DATA), &bytes).unwrap();
+    repairs(&dir, 0, "the writes after 0 are lost. The last one was 1010.");
+    says(&run(&dir, &["scan"]), 0, "");
+    says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
+}
+
+/// A `load` that waits for its next line meanwhile goes on in the repaired store.
+#[test]
+fn repair_while_a_load_waits() {
+    let (_top, dir) = store();
+    let mut child = spawn(&dir, "load");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut answer = |input: &str| {
+        stdin.write_all(input.as_bytes()).unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        line
+    };
+    assert_eq!(answer("put a first\n"), "ok 1\n");
+    assert_eq!(answer("put b second\n"), "ok 2\n");
+    damage(&dir, "second");
+    repairs(&dir, 1, "the writes after 1 are lost.");
+    assert_eq!(answer("put c third\n"), "ok 2\n");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    says(&run(&dir, &["scan"]), 0, "a\tfirst\nc\tthird\n");
 }
