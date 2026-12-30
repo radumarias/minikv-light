@@ -74,8 +74,12 @@ pub const NODE_PUT: u8 = 5;
 pub const NODE_DEL: u8 = 6;
 pub const NODE_START: u8 = 7;
 pub const NODE_STATE: u8 = 8;
-/// What stands in front of the value in the first three of them.
+pub const NODE_PUT_UNTIL: u8 = 9;
+pub const NODE_TIME: u8 = 10;
+/// What stands in front of the value in all of them but `NODE_STATE`, and behind that in a
+/// `NODE_PUT_UNTIL` and in a `NODE_TIME`.
 pub const NODE_FRONT: usize = 24;
+pub const NODE_TIMES: usize = 16;
 /// The longest key of a `NODE_START` and the longest value of a `NODE_STATE`.
 const MAX_GROUP: usize = 8;
 const MAX_STATE: usize = 4096;
@@ -86,7 +90,7 @@ pub const SUM: usize = 8;
 const END: usize = 8;
 
 /// The end of a key that stays. Other ends are in milliseconds since 1970.
-const NEVER: u64 = u64::MAX;
+pub const NEVER: u64 = u64::MAX;
 
 /// Trouble with the store, in words for the user.
 #[derive(Debug)]
@@ -269,6 +273,10 @@ impl<'a> Walk<'a> {
             (PUT_UNTIL, false) => has_key && (END..=END + MAX_VALUE).contains(&value),
             (DEL, false) => has_key && value == 0,
             (NODE_PUT, true) => has_key && (NODE_FRONT..=NODE_FRONT + MAX_VALUE).contains(&value),
+            (NODE_PUT_UNTIL, true) => {
+                has_key && (NODE_FRONT + NODE_TIMES..=NODE_FRONT + NODE_TIMES + MAX_VALUE).contains(&value)
+            }
+            (NODE_TIME, true) => key == 0 && value == NODE_FRONT + 8,
             (NODE_DEL, true) => has_key && value == NODE_FRONT,
             (NODE_START, true) => key <= MAX_GROUP && value == NODE_FRONT,
             (NODE_STATE, true) => key == 0 && value <= MAX_STATE,

@@ -69,6 +69,17 @@ pub fn write_entry(out: &mut Vec<u8>, e: &Entry) {
             bytes(out, key);
             bytes(out, value);
         }
+        What::PutUntil { key, value, time, end } => {
+            out.push(b'u');
+            bytes(out, key);
+            bytes(out, value);
+            number(out, time);
+            number(out, end);
+        }
+        What::Time(time) => {
+            out.push(b't');
+            number(out, time);
+        }
         What::Del(key) => {
             out.push(b'd');
             bytes(out, key);
@@ -86,6 +97,13 @@ pub fn read_entry<'a>(from: &mut &'a [u8], index: u64) -> Option<Entry<'a>> {
     let (term, n) = (parts.number()?, parts.number()?);
     let what = match parts.byte()? {
         b'p' => What::Put(parts.key()?, parts.bytes(MAX_VALUE)?),
+        b'u' => What::PutUntil {
+            key: parts.key()?,
+            value: parts.bytes(MAX_VALUE)?,
+            time: parts.number()?,
+            end: parts.number()?,
+        },
+        b't' => What::Time(parts.number()?),
         b'd' => What::Del(parts.key()?),
         b's' => What::Start(parts.bytes(8)?),
         _ => return None,
@@ -133,6 +151,12 @@ pub fn encode(group: u64, message: &Message) -> Vec<u8> {
                     o.push(b'p');
                     bytes(o, key);
                     bytes(o, value);
+                }
+                Request::PutFor(key, value, seconds) => {
+                    o.push(b'u');
+                    bytes(o, key);
+                    bytes(o, value);
+                    number(o, *seconds);
                 }
                 Request::Swap(key, old, new) => {
                     o.push(b's');
@@ -201,6 +225,7 @@ pub fn decode(message: &[u8]) -> Option<(u64, Message)> {
             let (id, term, at) = (p.number()?, p.number()?, p.number()?);
             let request = match p.byte()? {
                 b'p' => Request::Put(p.key()?.into(), p.bytes(MAX_VALUE)?.into()),
+                b'u' => Request::PutFor(p.key()?.into(), p.bytes(MAX_VALUE)?.into(), p.number()?),
                 b's' => {
                     let (key, old) = (p.key()?.into(), p.bytes(MAX_VALUE)?.into());
                     Request::Swap(key, old, p.bytes(MAX_VALUE)?.into())
@@ -253,10 +278,16 @@ mod tests {
     fn comes_out_as_it_went_in() {
         let mut entries = Vec::new();
         let long = vec![7; MAX_VALUE];
-        for (i, what) in
-            [What::Put(b"k", b""), What::Start(b"12345678"), What::Del(&[1; MAX_KEY]), What::Put(b"a b", &long)]
-                .into_iter()
-                .enumerate()
+        for (i, what) in [
+            What::Put(b"k", b""),
+            What::Start(b"12345678"),
+            What::Del(&[1; MAX_KEY]),
+            What::Put(b"a b", &long),
+            What::PutUntil { key: b"k", value: &long, time: 1, end: 2 },
+            What::Time(3),
+        ]
+        .into_iter()
+        .enumerate()
         {
             write_entry(&mut entries, &Entry { index: 0, term: 5, n: i as u64, what });
         }
@@ -271,6 +302,7 @@ mod tests {
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Put(b"k".into(), long.clone()) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Swap(vec![1; MAX_KEY], long.clone(), long) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Swap(b"k".into(), vec![], b" x".into()) },
+            Message::Pass { id: 1, term: 2, at: 3, request: Request::PutFor(b"k".into(), b"v".into(), 9) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Del(b"k".into()) },
             Message::Pass { id: 1, term: 2, at: 3, request: Request::Get(b"k".into()) },
             Message::Passed { id: 1, answer: Answer::Ok(2) },

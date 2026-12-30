@@ -10,7 +10,7 @@
 use crate::log::{Found, Log, Values};
 use crate::raft::{Answer, Message, Out, Raft, Request, Time};
 use crate::store::{Change, Doing, Result, Trouble, MAX_KEY, MAX_VALUE};
-use crate::{net, wire, Line};
+use crate::{clock, net, wire, Line};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -107,6 +107,7 @@ pub fn run(dir: &Path, me: usize, list: &str) -> Result<()> {
             Err(RecvTimeoutError::Timeout) => None,
             other => Some(other.expect("`shared` holds a sender")),
         };
+        raft.set_wall_clock(clock::now());
         let mut count = 0;
         while let Some(e) = event {
             match e {
@@ -493,12 +494,13 @@ fn parse(line: &[u8]) -> std::result::Result<Request, String> {
         return crate::check_swap(key, old, new).map(|()| Request::Swap(key.into(), old.into(), new.into()));
     }
     if !line.starts_with(b"put ") && !line.starts_with(b"del ") {
-        return Err("it isn't `put K V`, `swap K OLD NEW`, `del K` or `get K`".into());
+        return Err("it isn't `put K V`, `put K V ttl SECONDS`, `swap K OLD NEW`, `del K` or `get K`".into());
     }
     match crate::parse(line)? {
         Line::Change(Change::Put(key, value)) => Ok(Request::Put(key.into(), value.into())),
+        Line::Change(Change::PutFor(key, value, seconds)) => Ok(Request::PutFor(key.into(), value.into(), seconds)),
         Line::Change(Change::Del(key)) => Ok(Request::Del(key.into())),
-        _ => Err("a node can't store keys with a time (ttl) yet".into()),
+        Line::Compact => unreachable!("it begins with put or del"),
     }
 }
 

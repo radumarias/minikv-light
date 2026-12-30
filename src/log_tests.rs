@@ -7,19 +7,37 @@ fn temp() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir()).unwrap()
 }
 
-/// What an entry holds: term, N, key and value. Without a value it takes the key away.
-type Full = (u64, u64, Vec<u8>, Option<Vec<u8>>);
+/// What an entry holds: term, N, key and value, and the times of the write and of the end. Without a
+/// value it takes the key away, and without a key it says only the time.
+type Full = (u64, u64, Vec<u8>, Option<Vec<u8>>, u64, u64);
+
+/// What is there after these entries.
+fn held(entries: &[Full]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    let mut late = 0;
+    for (_, _, key, value, time, end) in entries {
+        match value {
+            Some(value) => drop(all.insert(key.clone(), (*end, value.clone()))),
+            None => drop(all.remove(key)),
+        }
+        late = late.max(*time);
+        all.retain(|_, (end, _)| *end > late);
+    }
+    all.into_iter().map(|(key, (_, value))| (key, value)).collect()
+}
 
 fn entries(log: &Log, from: u64, most: u64) -> Vec<Full> {
     let mut all = Vec::new();
     if from <= log.last().1 {
         log.read(from, most, |e| {
             assert_eq!(e.index, from + all.len() as u64);
-            let (key, value) = match e.what {
-                What::Put(k, v) => (k, Some(v.to_vec())),
-                What::Del(k) | What::Start(k) => (k, None),
+            let (key, value, time, end) = match e.what {
+                What::Put(k, v) => (k, Some(v.to_vec()), 0, NEVER),
+                What::PutUntil { key, value, time, end } => (key, Some(value.to_vec()), time, end),
+                What::Del(k) | What::Start(k) => (k, None, 0, NEVER),
+                What::Time(time) => (&b""[..], None, time, NEVER),
             };
-            all.push((e.term, e.n, key.to_vec(), value));
+            all.push((e.term, e.n, key.to_vec(), value, time, end));
         })
         .unwrap();
     }
@@ -34,7 +52,7 @@ fn like_a_list() {
         let dir = temp();
         let mut log = Log::open(dir.path(), 1, LIST, 77).unwrap();
         let (mut now, mut safe): (Vec<Full>, Vec<Full>) = (vec![], vec![]);
-        let (mut commit, mut safe_commit, mut term) = (0, 0, 1);
+        let (mut commit, mut safe_commit, mut term, mut late) = (0, 0, 1, 0);
         for _ in 0..150 {
             match rng.random_range(0..10) {
                 0..=4 => {
@@ -46,14 +64,28 @@ fn like_a_list() {
                         let key = vec![rng.random_range(b'a'..b'f')];
                         let value = rng.random_ratio(3, 4).then(|| vec![rng.random(); rng.random_range(0..300)]);
                         let n = now.last().map_or(0, |e| e.1) + 1;
-                        let what = value.as_ref().map_or(What::Del(&key), |v| What::Put(&key, v));
+                        // The time goes on by itself, also when the log goes back.
+                        let kind = rng.random_range(0..4);
+                        late += rng.random_range(0..20);
+                        let end = late + rng.random_range(1..400);
+                        let (n, key, value, time, end) = match value {
+                            Some(value) if kind < 2 => (n, key, Some(value), late, end),
+                            None if kind == 0 => (n - 1, vec![], None, late, NEVER),
+                            value => (n, key, value, 0, NEVER),
+                        };
+                        let what = match &value {
+                            Some(value) if end != NEVER => What::PutUntil { key: &key, value, time, end },
+                            Some(value) => What::Put(&key, value),
+                            None if key.is_empty() => What::Time(time),
+                            None => What::Del(&key),
+                        };
                         let index = now.len() as u64 + 1;
                         if index == log.last().1 + 1 {
                             assert_eq!(log.add(term, what), (index, n));
                         } else {
                             log.put(Entry { index, term, n, what });
                         }
-                        now.push((term, n, key, value));
+                        now.push((term, n, key, value, time, end));
                     }
                 }
                 5 | 6 => {
@@ -86,8 +118,15 @@ fn like_a_list() {
             }
             let looks = rng.random_ratio(1, 3);
             // What a key holds after the last entry, wherever that is: in the file or not, confirmed or not.
+            let all = if looks { held(&now) } else { BTreeMap::new() };
+            assert_eq!(log.time(), now.iter().map(|e| e.4).max().unwrap_or(0));
             for key in (b'a'..b'f').filter(|_| looks) {
-                let value = now.iter().rfind(|e| e.2 == [key]).and_then(|e| e.3.as_ref());
+                let value = all.get(&vec![key]);
+                // Has it an end that is still to come?
+                let end = now.iter().rfind(|e| e.2 == [key]).map_or(NEVER, |e| e.5);
+                if value.is_some() && end != NEVER {
+                    assert!(!log.ends_by(&[key], end - 1) && log.ends_by(&[key], end));
+                }
                 if let Some(value) = value {
                     let other: Vec<u8> = value.iter().map(|b| b ^ 1).collect();
                     assert!(log.holds(&[key], value));
@@ -100,13 +139,13 @@ fn like_a_list() {
             assert_eq!(log.last(), (now.last().map_or(0, |e| e.0), now.len() as u64));
         }
         log.flush(true).unwrap();
-        let mut keys = BTreeMap::new();
-        for (_, _, key, value) in &now[..commit as usize] {
-            match value {
-                Some(value) => drop(keys.insert(key.clone(), value.clone())),
-                None => drop(keys.remove(key)),
-            }
-        }
+        let mut keys = held(&now[..commit as usize]);
+        let known = &log.known;
+        assert!(known.keys.keys().eq(keys.keys()));
+        let ending = known.keys.iter().filter(|(_, kept)| kept.end != NEVER).map(|(key, kept)| (kept.end, key.clone()));
+        assert_eq!(known.ending, ending.collect());
+        // For the clock of the computer all these ends are long past.
+        keys.retain(|key, _| known.keys[key].end == NEVER);
         assert!(Stopped::open(dir.path()).is_err()); // it still runs
         drop(log);
         let stopped = Stopped::open(dir.path()).unwrap();
@@ -134,6 +173,8 @@ fn small() -> tempfile::TempDir {
     log.add(1, What::Put(b"bread", b"1"));
     log.flush(true).unwrap();
     log.put(Entry { index: 2, term: 2, n: 1, what: What::Put(b"milk", b"3") });
+    log.add(2, What::PutUntil { key: b"egg", value: b"1", time: 5, end: 9 });
+    log.add(2, What::Time(6));
     log.confirm();
     log.flush(true).unwrap();
     dir

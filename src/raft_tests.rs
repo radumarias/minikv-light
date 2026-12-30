@@ -22,8 +22,22 @@ struct Node {
     /// It does nothing before that, because its disk is slow or somebody stopped it.
     busy: Time,
     wake: Time,
-    /// How far its clock is ahead.
+    /// How far its own clock is ahead.
     ahead: Time,
+    /// How far the computer's clock is ahead of the true time, in milliseconds.
+    wall: i64,
+}
+
+/// An entry of the log, but not the start of a leader.
+#[derive(Debug, PartialEq)]
+struct Logged {
+    n: u64,
+    /// None if it only says how late it is. Whatever stores a value is a `Put` here.
+    request: Option<Request>,
+    /// The time of the log up to here.
+    time: u64,
+    /// When the value ends, if this is one that does.
+    end: u64,
 }
 
 /// The connection on which one node sends to another.
@@ -57,7 +71,12 @@ struct World {
     told: Vec<(usize, String)>,
     /// Now and then something takes long, or goes wrong.
     wild: bool,
+    /// The computers' clocks may be wrong by hours, and jump.
+    bad_clocks: bool,
 }
+
+/// The computers' clocks are never further than this from the true time, if they aren't bad.
+const APART: Time = 1500 * MS;
 
 fn list(nodes: usize) -> String {
     (0..nodes).map(|i| format!("n{i}:1")).collect::<Vec<_>>().join(",")
@@ -74,6 +93,7 @@ impl World {
             busy: 0,
             wake: Time::MAX,
             ahead: rng.random_range(1..100) * SECOND,
+            wall: rng.random_range(-1500..=1500),
         };
         World {
             nodes: (0..nodes).map(|_| node(&mut rng)).collect(),
@@ -84,6 +104,7 @@ impl World {
             open: Vec::new(),
             told: Vec::new(),
             wild: false,
+            bad_clocks: false,
         }
     }
 
@@ -193,6 +214,7 @@ impl World {
         let node = &mut self.nodes[i];
         let raft = node.raft.as_mut().unwrap();
         let now = self.now + node.ahead;
+        raft.set_wall_clock((1_800_000_000_000 + (self.now / MS) as i64 + node.wall) as u64);
         for what in node.inbox.drain(..) {
             match what {
                 Come::Link(to, up) => raft.link(to, up),
@@ -266,14 +288,15 @@ impl World {
             let key = vec![self.rng.random_range(b'a'..b'd')];
             let len = if self.rng.random_ratio(1, 50) { 400_000 } else { 0 };
             let value = [format!("{}.", self.ops.len()).as_bytes(), &vec![b'v'; len]].concat();
-            let request = match self.rng.random_range(0..13) {
-                0..=4 => Request::Get(key),
-                5 => Request::Del(key),
-                6..=9 => Request::Put(key, value),
+            let request = match self.rng.random_range(0..16) {
+                0..=5 => Request::Get(key),
+                6 => Request::Del(key),
+                7..=8 => Request::Put(key, value),
+                9..=12 => Request::PutFor(key, value, self.rng.random_range(1..5)),
                 _ => {
                     // Often from the value that somebody has just written or wants to write.
                     let puts = self.ops.iter().rev().filter_map(|op| match &op.request {
-                        Request::Put(k, v) | Request::Swap(k, _, v) if *k == key => Some(v),
+                        Request::Put(k, v) | Request::PutFor(k, v, _) | Request::Swap(k, _, v) if *k == key => Some(v),
                         _ => None,
                     });
                     let old = puts.take(5).collect::<Vec<_>>().choose(&mut self.rng).map_or(vec![], |v| v.to_vec());
@@ -286,6 +309,10 @@ impl World {
 
     fn some_trouble(&mut self) {
         let (i, j) = (self.random_node(), self.random_node());
+        if self.bad_clocks && self.rng.random_ratio(1, 4) {
+            let most = *[1_000, 10_000, 5_000_000].choose(&mut self.rng).unwrap();
+            self.nodes[i].wall = self.rng.random_range(-most..=most);
+        }
         match self.rng.random_range(0..12) {
             0 | 1 => self.unlink(i, j),
             2 => {
@@ -351,77 +378,115 @@ impl World {
     }
 
     /// Lets the group come to rest, and then checks what the clients got.
-    fn check(&mut self) {
+    fn check(&mut self) -> usize {
         let all: Vec<_> = self.all().collect();
         self.wild = false;
         self.only(&all);
         self.time_to_answer(&all);
         self.run_until(self.now + 10 * SECOND);
         assert!(self.open.is_empty());
-        let logs: Vec<Vec<(u64, Request)>> = all.iter().map(|i| self.log_of(*i)).collect();
+        let logs: Vec<Vec<Logged>> = all.iter().map(|i| self.log_of(*i)).collect();
         assert!(logs.iter().all(|log| *log == logs[0]), "the logs are different");
-        check_answers(&self.ops, &logs[0]);
+        check_answers(&self.ops, &logs[0], (!self.bad_clocks).then_some(APART + 100 * MS))
     }
 
-    /// The writes in the log of a node, with their numbers.
-    fn log_of(&self, i: usize) -> Vec<(u64, Request)> {
+    /// The writes in the log of a node.
+    fn log_of(&self, i: usize) -> Vec<Logged> {
         let raft = self.nodes[i].raft.as_ref().unwrap();
         assert_eq!(raft.log().state().commit, raft.log().last().1);
-        let mut log = Vec::new();
+        let (mut log, mut late) = (Vec::new(), 0);
         let read = raft.log().read(1, u64::MAX, |e| {
-            let request = match e.what {
-                What::Put(k, v) => Request::Put(k.into(), v.into()),
-                What::Del(k) => Request::Del(k.into()),
+            let (request, time, end) = match e.what {
+                What::Put(k, v) => (Some(Request::Put(k.into(), v.into())), 0, u64::MAX),
+                What::PutUntil { key, value, time, end } => (Some(Request::Put(key.into(), value.into())), time, end),
+                What::Del(k) => (Some(Request::Del(k.into())), 0, u64::MAX),
+                What::Time(time) => (None, time, u64::MAX),
                 What::Start(_) => return,
             };
-            log.push((e.n, request));
+            late = late.max(time);
+            log.push(Logged { n: e.n, request, time: late, end });
         });
         read.unwrap();
         log
     }
 }
 
-/// Is there one order that explains all answers? The log gives the order of the writes. Each
-/// operation gets the earliest place in it that isn't before one that had ended when it began, or
-/// that came earlier on the same connection.
-fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
+/// Is there one order that explains all answers? The log gives the order of the writes, and says where
+/// keys end. Each operation gets the earliest place in it that isn't before one that had ended when it
+/// began, or that came earlier on the same connection.
+///
+/// If the clocks are never further than `apart` from the true time, the keys also have to end on time.
+fn check_answers(ops: &[Op], log: &[Logged], apart: Option<Time>) -> usize {
     let mut places = HashMap::new(); // the values are all different
-    for (i, (n, request)) in log.iter().enumerate() {
-        assert_eq!(*n, i as u64 + 1);
-        if let Request::Put(_, value) = request {
-            // Also of a `swap` nothing but the new value is in the log.
+    let mut place_of = HashMap::new();
+    let mut writes = 0;
+    for (i, Logged { n, request, .. }) in log.iter().enumerate() {
+        writes += request.is_some() as u64;
+        assert_eq!(*n, writes);
+        if request.is_some() {
+            place_of.insert(*n, i + 1);
+        }
+        if let Some(Request::Put(_, value)) = request {
+            // Also of a `swap` or a `put` with a time nothing but the new value is in here.
             assert!(places.insert(value, i + 1).is_none(), "written twice");
         }
     }
-    // What a key holds after so many writes.
-    type Steps<'a> = Vec<(usize, Option<&'a Vec<u8>>)>;
-    let mut history: HashMap<&[u8], Steps> = HashMap::new();
-    for (i, (_, request)) in log.iter().enumerate() {
-        let (Request::Put(key, _) | Request::Swap(key, ..) | Request::Del(key) | Request::Get(key)) = request;
-        let value = if let Request::Put(_, value) = request { Some(value) } else { None };
-        history.entry(key).or_insert_with(|| vec![(0, None)]).push((i + 1, value));
+    // What a key holds after so many entries, and if that is nothing, which value has ended then.
+    type Step<'a> = (usize, Option<&'a Vec<u8>>, Option<&'a Vec<u8>>);
+    let mut history: HashMap<&[u8], Vec<Step>> = HashMap::new();
+    let mut ends: BTreeMap<&[u8], (u64, &Vec<u8>)> = BTreeMap::new();
+    let mut late = 0;
+    for (i, Logged { request, time, end, .. }) in log.iter().enumerate() {
+        assert!(*time >= late, "the time goes back");
+        late = *time;
+        if let Some(Request::Put(key, _) | Request::Del(key)) = request {
+            let value = if let Some(Request::Put(_, value)) = request { Some(value) } else { None };
+            history.entry(key).or_insert_with(|| vec![(0, None, None)]).push((i + 1, value, None));
+            ends.remove(&key[..]);
+            if let Some(value) = value.filter(|_| *end != u64::MAX) {
+                ends.insert(key, (*end, value));
+            }
+        }
+        for (key, (_, value)) in ends.extract_if(.., |_, (end, _)| *end <= late) {
+            history.get_mut(key).unwrap().push((i + 1, None, Some(value)));
+        }
     }
-
-    // The first place after so many writes at which the key holds what is asked for.
-    let none = vec![(0, None)];
+    // The first place after so many entries at which the key holds what is asked for.
+    let none = vec![(0, None, None)];
     let first = |key: &[u8], after: usize, fits: &dyn Fn(Option<&Vec<u8>>) -> bool| {
         let steps = history.get(key).unwrap_or(&none);
-        let ends = steps.iter().skip(1).map(|s| s.0).chain([usize::MAX]);
-        steps.iter().zip(ends).find(|(s, end)| fits(s.1) && *end > after).map(|(s, _)| after.max(s.0))
+        let until = steps.iter().skip(1).map(|s| s.0).chain([usize::MAX]);
+        let found = steps.iter().zip(until).find(|(s, until)| fits(s.1) && *until > after);
+        found.map(|(s, _)| (after.max(s.0), s.2))
     };
+    let with_time: HashMap<&Vec<u8>, (&Op, Time)> = ops
+        .iter()
+        .filter_map(|op| match &op.request {
+            Request::PutFor(_, value, seconds) => Some((value, (op, seconds * SECOND))),
+            _ => None,
+        })
+        .collect();
 
+    let mut ended = 0;
     let mut done: Vec<(Time, usize)> = Vec::new(); // when it ended, and its place
     let mut last_of: HashMap<u64, usize> = HashMap::new();
     for op in ops {
         let after = done.iter().filter(|(end, _)| *end < op.start).map(|(_, place)| *place).max().unwrap_or(0);
         let after = after.max(last_of.get(&op.connection).copied().unwrap_or(0));
         let place = match (&op.request, &op.end) {
-            (Request::Swap(key, old, _), Some((_, Answer::No))) => first(key, after, &|v| v != Some(old))
-                .unwrap_or_else(|| panic!("the old value was there all the time: {op:?}")),
-            (Request::Put(_, value) | Request::Swap(_, _, value), end) => {
+            (Request::Swap(key, old, _), Some((end, Answer::No))) => {
+                let (place, gone) = first(key, after, &|v| v != Some(old))
+                    .unwrap_or_else(|| panic!("the old value was there all the time: {op:?}"));
+                if let (Some((put, time)), Some(apart)) = (gone.map(|v| with_time[v]), apart) {
+                    assert!(*end + 2 * apart >= put.start + time, "gone too early: {put:?} {op:?}");
+                }
+                ended += gone.is_some() as usize;
+                place
+            }
+            (Request::Put(_, value) | Request::PutFor(_, value, _) | Request::Swap(_, _, value), end) => {
                 let place = places.get(value).copied();
                 if let Some((_, Answer::Ok(n))) = end {
-                    assert_eq!(place, Some(*n as usize), "a confirmed write is gone: {op:?}");
+                    assert_eq!(place, Some(place_of[n]), "a confirmed write is gone: {op:?}");
                 }
                 let Some(place) = place else { continue };
                 if let Request::Swap(key, old, _) = &op.request {
@@ -432,12 +497,24 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
                 place
             }
             (Request::Del(key), Some((_, Answer::Ok(n)))) => {
-                assert!(matches!(&log[*n as usize - 1].1, Request::Del(k) if k == key));
-                *n as usize
+                assert!(matches!(&log[place_of[n] - 1].request, Some(Request::Del(k)) if k == key));
+                place_of[n]
             }
-            (Request::Get(key), Some((_, answer @ (Answer::Value(_) | Answer::Nothing)))) => {
+            (Request::Get(key), Some((end, answer @ (Answer::Value(_) | Answer::Nothing)))) => {
                 let found = if let Answer::Value(value) = answer { value.as_ref() } else { None };
-                first(key, after, &|v| v == found).unwrap_or_else(|| panic!("an old value came back: {op:?}"))
+                let (place, gone) =
+                    first(key, after, &|v| v == found).unwrap_or_else(|| panic!("an old value came back: {op:?}"));
+                if let Some(apart) = apart {
+                    if let Some((put, time)) = gone.map(|v| with_time[v]) {
+                        assert!(*end + 2 * apart >= put.start + time, "gone too early: {put:?} {op:?}");
+                    }
+                    if let Some((put, time)) = found.and_then(|v| with_time.get(v)) {
+                        let written = put.end.as_ref().map_or(Time::MAX / 2, |e| e.0);
+                        assert!(op.start <= written + time + 2 * apart, "there too long: {put:?} {op:?}");
+                    }
+                }
+                ended += gone.is_some() as usize;
+                place
             }
             _ => continue,
         };
@@ -448,14 +525,16 @@ fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
             done.push((end, place));
         }
     }
+    ended
 }
 
 fn wild_times(seeds: std::ops::Range<u64>) {
-    let (mut real, mut wiped, mut longest, mut won, mut no) = (0, 0, 0, 0, 0);
+    let (mut real, mut wiped, mut longest, mut won, mut no, mut ended) = (0, 0, 0, 0, 0, 0);
     for seed in seeds {
         let nodes = [3, 5, 3, 2, 3, 4, 7, 1][seed as usize % 8];
         let mut w = World::new(seed, nodes);
         w.wild = true;
+        w.bad_clocks = seed / 8 % 2 == 1;
         for i in w.all() {
             if w.rng.random_ratio(2, 3) {
                 w.start(i);
@@ -481,7 +560,7 @@ fn wild_times(seeds: std::ops::Range<u64>) {
         }
         w.only(&some);
         longest = longest.max(w.time_to_answer(&some));
-        w.check();
+        ended += w.check();
         real += w.ops.iter().filter(|op| op.end.as_ref().is_some_and(|e| e.1 != Answer::Retry)).count();
         let swaps = w.ops.iter().filter(|op| matches!(op.request, Request::Swap(..))).filter_map(|op| op.end.as_ref());
         for (_, answer) in swaps {
@@ -491,7 +570,7 @@ fn wild_times(seeds: std::ops::Range<u64>) {
         wiped += w.told.iter().filter(|t| t.1.contains("took part before. It gets")).count();
     }
     assert!(real > 3000 && wiped > 0, "{real} {wiped}");
-    assert!(won > 300 && no > 300, "{won} {no}");
+    assert!(won > 200 && no > 300 && ended > 80, "{won} {no} {ended}");
     assert!(longest < 6 * SECOND, "{longest}");
 }
 
@@ -835,6 +914,106 @@ fn only_one_wins() {
     }
     // Now and then the winner didn't hear of it.
     assert!(heard > 50 && lost > 3, "{heard} {lost}");
+}
+
+/// The key ends on time, also if nodes go away meanwhile, and only once.
+#[test]
+fn a_key_ends_for_everybody() {
+    for seed in 0..60 {
+        let mut w = good_group(seed, 3);
+        let off = w.rng.random_range(0..5000) * MS;
+        let put = w.ask(0, 1, Request::PutFor(b"lock".into(), b"anna".into(), 30));
+        w.run_until(w.now + SECOND);
+        let start = w.ops[put].end.as_ref().unwrap().0;
+        // Another one decides, or all are off for a while.
+        let old = leader(&w);
+        w.run_until(start + 5 * SECOND);
+        if seed % 2 == 0 {
+            w.stop(old);
+        } else {
+            w.only(&[]);
+            w.run_until(w.now + off);
+            w.only(&[0, 1, 2]);
+        }
+        let there: Vec<_> = w.all().filter(|i| w.nodes[*i].raft.is_some()).collect();
+        let get = |w: &mut World, i: usize| {
+            let op = w.ask(i, 2, Request::Get(b"lock".into()));
+            w.run_until(w.now + 100 * MS);
+            w.ops[op].end.clone().unwrap().1
+        };
+        w.run_until(start + 30 * SECOND - 2 * APART - 200 * MS);
+        for i in &there {
+            assert_eq!(get(&mut w, *i), Answer::Value(Some(b"anna".into())));
+        }
+        w.run_until(start + 30 * SECOND + 2 * APART);
+        let entries = |w: &World| w.nodes[there[0]].raft.as_ref().unwrap().log().last().1;
+        let before = entries(&w);
+        let swap = Request::Swap(b"lock".into(), b"anna".into(), b"bert".into());
+        let op = w.ask(there[0], 1, swap);
+        w.run_until(w.now + 100 * MS);
+        assert_eq!(w.ops[op].end.as_ref().unwrap().1, Answer::No);
+        for i in &there {
+            assert_eq!(get(&mut w, *i), Answer::Nothing);
+        }
+        assert_eq!(entries(&w), before + 1);
+        // It is gone from memory too.
+        assert!(!w.nodes[there[0]].raft.as_ref().unwrap().log().keys().contains_key(&b"lock"[..]));
+        w.check();
+    }
+}
+
+/// Once it was gone, it stays gone, however wrong the clock of the next leader is. And as soon as
+/// all is well again, a new key lasts as long as it should.
+#[test]
+fn a_wrong_clock_brings_nothing_back() {
+    for (seed, wrong) in (0..40).zip([-3_600_000, 3_600_000, -5_000, 5_000].into_iter().cycle()) {
+        let mut w = good_group(seed, 3);
+        w.bad_clocks = true;
+        let first = leader(&w);
+        w.nodes[first].wall = wrong;
+        w.ask(first, 1, Request::PutFor(b"a".into(), b"x".into(), 3));
+        w.run_until(w.now + 4 * SECOND);
+        let ask = |w: &mut World, node, request| {
+            let op = w.ask(node, 1, request);
+            w.run_until(w.now + 50 * MS);
+            w.ops[op].end.clone().unwrap().1
+        };
+        assert_eq!(ask(&mut w, first, Request::Get(b"a".into())), Answer::Nothing);
+        w.nodes.iter_mut().for_each(|n| n.wall = 0);
+        w.stop(first);
+        w.run_until(w.now + 5 * SECOND);
+        let second = leader(&w);
+        assert_eq!(ask(&mut w, second, Request::Get(b"a".into())), Answer::Nothing);
+        assert!(matches!(ask(&mut w, second, Request::PutFor(b"b".into(), b"y".into(), 3)), Answer::Ok(_)));
+        w.run_until(w.now + 2800 * MS);
+        assert_eq!(ask(&mut w, second, Request::Get(b"b".into())), Answer::Value(Some(b"y".into())));
+        w.run_until(w.now + 200 * MS);
+        assert_eq!(ask(&mut w, second, Request::Get(b"b".into())), Answer::Nothing);
+        w.check();
+    }
+}
+
+/// A computer without a battery starts in 1970 and gets the right time a moment later.
+#[test]
+fn a_clock_that_is_put_right() {
+    let mut w = good_group(8, 3);
+    w.bad_clocks = true;
+    let first = leader(&w);
+    w.all().filter(|i| *i != first).for_each(|i| w.nodes[i].wall = -1_700_000_000_000);
+    w.ask(first, 1, Request::PutFor(b"a".into(), b"x".into(), 60));
+    w.run_until(w.now + SECOND);
+    w.stop(first);
+    w.run_until(w.now + 5 * SECOND);
+    let second = leader(&w);
+    for (wait, there) in [(0, true), (50 * SECOND, true), (10 * SECOND, false)] {
+        w.run_until(w.now + wait);
+        let op = w.ask(second, 1, Request::Get(b"a".into()));
+        w.run_until(w.now + 100 * MS);
+        let right = if there { Answer::Value(Some(b"x".into())) } else { Answer::Nothing };
+        assert_eq!(w.ops[op].end.as_ref().unwrap().1, right);
+        w.nodes.iter_mut().for_each(|n| n.wall = 0);
+    }
+    w.check();
 }
 
 /// `no` because of a value that isn't confirmed yet has to wait for that.

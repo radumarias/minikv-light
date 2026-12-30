@@ -13,6 +13,13 @@
 //!   right one, a `put` goes there. That needs no other check later: in the end the entries in front of
 //!   it are the same for all, or it isn't there. If it is another value, the answer has to wait like
 //!   that of a `get`, because that value may never get confirmed, or there may be a newer leader.
+//! * That a key has ended is a thing of the log and not of the clocks (see `log.rs`), because these are
+//!   never the same. The leader gives a key with a time its end. When it finds later, for a `get` or a
+//!   `swap`, that its clock has reached that end, it first adds an entry with the time, and the answer
+//!   has to wait for that as for any other write. As long as nobody asks, nothing is written.
+//! * The clock for that is the computer's, but it never falls behind the time of the log: from there on
+//!   it goes on with this node's own clock (`Raft::late`). So a key also ends when the clock of the
+//!   leader, or that of the leader before, was wrong.
 //! * Any node takes requests and passes them on to the leader. When a node says `retry` for a write,
 //!   that write is in the log already or never gets there. So it can't undo a later one.
 //! * A node with an empty folder can't know whether it is new or has lost its folder. With the folder
@@ -68,6 +75,8 @@ pub type Origin = (u64, u64);
 #[derive(Clone, PartialEq, Debug)]
 pub enum Request {
     Put(Vec<u8>, Vec<u8>),
+    /// The key ends after so many seconds.
+    PutFor(Vec<u8>, Vec<u8>, u64),
     /// The key, the value that it has to have, and the new one.
     Swap(Vec<u8>, Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
@@ -265,6 +274,10 @@ pub struct Raft {
     /// Entries up to here are confirmed as far as this node has heard.
     commit: u64,
     written: Time,
+    /// The computer's clock, in milliseconds since 1970.
+    wall: u64,
+    /// The last time of the log that was ahead of what this node thought, and when it came.
+    ahead: (Time, u64),
     random: u64,
     out: Vec<Out>,
     /// The part of the log that was sent last, because others often need the same.
@@ -281,6 +294,7 @@ struct Part {
 
 impl Raft {
     pub fn new(log: Log, nodes: usize, random: u64, now: Time) -> Raft {
+        let late = log.time();
         let mut raft = Raft {
             me: log.state().me as usize,
             nodes,
@@ -306,6 +320,8 @@ impl Raft {
             next_id: random >> 2,
             not_yet: Vec::new(),
             written: now,
+            wall: 0,
+            ahead: (now, late),
             random: random | 1,
             out: Vec::new(),
             part: None,
@@ -346,6 +362,21 @@ impl Raft {
     fn moment(&mut self, now: Time) -> Time {
         self.clock = now.max(self.clock + 1);
         self.clock
+    }
+
+    /// Has to be called before anything else that happens at a new moment.
+    pub fn set_wall_clock(&mut self, ms: u64) {
+        self.wall = ms;
+    }
+
+    /// How late it is for the keys that end, in milliseconds since 1970. Never before the time of the log.
+    fn late(&mut self, now: Time) -> u64 {
+        let goes_on = |(since, ms): (Time, u64)| ms + now.saturating_sub(since) / MS;
+        let log = self.log.time();
+        if log > goes_on(self.ahead) {
+            self.ahead = (now, log);
+        }
+        self.wall.max(goes_on(self.ahead))
     }
 
     fn state(&self) -> &State {
@@ -416,15 +447,23 @@ impl Raft {
 
     /// The leader gives the request its place in the log.
     fn lead(&mut self, now: Time, who: Who, request: Request) {
-        let at = self.moment(now);
+        let (at, late) = (self.moment(now), self.late(now));
         let term = self.state().term;
         let Role::Leader(leader) = &mut self.role else { return };
+        if let Request::Get(key) | Request::Swap(key, ..) = &request {
+            if self.log.ends_by(key, late) {
+                self.log.add(term, What::Time(late));
+            }
+        }
         let (key, result) = match request {
             Request::Get(key) => (Some(key), Answer::Nothing),
             Request::Swap(key, old, _) if !self.log.holds(&key, &old) => (None, Answer::No),
-            Request::Put(..) | Request::Swap(..) | Request::Del(_) => {
+            Request::Put(..) | Request::PutFor(..) | Request::Swap(..) | Request::Del(_) => {
                 let what = match &request {
                     Request::Put(key, value) | Request::Swap(key, _, value) => What::Put(key, value),
+                    Request::PutFor(key, value, seconds) => {
+                        What::PutUntil { key, value, time: late, end: late + seconds * 1000 }
+                    }
                     Request::Del(key) | Request::Get(key) => What::Del(key),
                 };
                 let (index, n) = self.log.add(term, what);
@@ -764,6 +803,7 @@ impl Raft {
             }
             self.log.put(entry);
         }
+        self.late(now); // its time goes on from now, not only when this node leads
         self.commit = self.commit.max(commit.min(index));
         self.send(from, Message::Appended { term, at, fits: true, index });
         Ok(())

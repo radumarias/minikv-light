@@ -204,8 +204,10 @@ fn lines_and_answers() {
         ("", "error"),
         ("put a", "error"),
         ("put  a", "error"),
-        ("put a b ttl 5", "error"),
         ("put a b ttl 0", "error"),
+        ("put a b ttl 1000000001", "error"),
+        ("put  b ttl 5", "error"),
+        ("ttl 5", "error"),
         ("get", "error"),
         ("get ", "error"),
         ("get a b", "error"),
@@ -305,6 +307,76 @@ fn lines_with_swap() {
         let found: Vec<_> = out.lines().map(|l| if l.starts_with("ok ") { "ok" } else { l }).collect();
         assert_eq!(found, lines.map(|l| l.1));
     }
+}
+
+/// The user's examples: whichever node one asks, and whether it was restarted or not.
+#[test]
+fn keys_end_by_themselves() {
+    let mut g = Group::started(3);
+    let start = Instant::now();
+    let until = |ms| std::thread::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed()));
+    let mut c = g.connect(1);
+    let lines = [
+        ("put session anna ttl 5", "ok 1"),
+        ("get session", "value anna"),
+        ("put lock anna ttl 5", "ok 2"),
+        ("put early anna ttl 5", "ok 3"),
+        ("swap early anna bert", "ok 4"), // and now it stays
+        ("put again 1 ttl 5", "ok 5"),
+        ("put again 2", "ok 6"),
+        ("put short 1", "ok 7"),
+        ("put short 2 ttl 1", "ok 8"),
+        ("put gone 1 ttl 5", "ok 9"),
+        ("del gone", "ok 10"),
+        ("put long 1  ttl 1000000000", "ok 11"),
+        ("put text ttl 1", "ok 12"),
+        ("put empty  ttl 007", "ok 13"),
+        ("get empty", "value "),
+    ];
+    for (line, answer) in lines {
+        assert_eq!(c.ask(line).unwrap(), answer, "{line}");
+    }
+    until(1500);
+    assert_eq!(g.ask_all(&[2], "get short"), "none");
+    assert_eq!(g.ask_all(&[0], "swap short 2 3"), "no");
+    // Now another one does the work.
+    g.kill(0);
+    until(4000);
+    for i in [1, 2] {
+        assert_eq!(g.ask_all(&[i], "get session"), "value anna");
+        assert_eq!(g.ask_all(&[i], "get short"), "none");
+    }
+    g.start(0);
+    until(5600);
+    assert_eq!(g.ask_all(&[1], "swap lock anna bert"), "no");
+    for i in 0..3 {
+        let mut c = g.connect(i);
+        let mut ask = |line: &str| match c.ask(line).unwrap() {
+            answer if answer == "retry" => g.ask_all(&[i], line),
+            answer => answer,
+        };
+        for key in ["session", "lock", "short", "gone"] {
+            assert_eq!(ask(&format!("get {key}")), "none", "{key}");
+        }
+        for (key, value) in [("early", "bert"), ("again", "2"), ("long", "1 "), ("text", "ttl 1")] {
+            assert_eq!(ask(&format!("get {key}")), format!("value {value}"));
+        }
+    }
+    // That a key ends is no write.
+    assert_eq!(g.ask_all(&[1], "put x 1 ttl 1"), "ok 14");
+    // All are off when `empty` and `x` end.
+    std::thread::sleep(Duration::from_millis(1200)); // what is confirmed gets written down
+    (0..3).for_each(|i| g.kill(i));
+    until(8000);
+    let all = "again\t2\nearly\tbert\nlong\t1 \ntext\tttl 1\n";
+    for i in 0..3 {
+        assert_eq!(String::from_utf8(g.local(i, &["scan"]).stdout).unwrap(), all);
+        assert_eq!(g.local(i, &["get", "x"]).status.code(), Some(1));
+    }
+    (0..3).for_each(|i| g.start(i));
+    assert_eq!(g.ask_all(&[2], "swap empty  1"), "no");
+    assert_eq!(g.ask_all(&[0], "get x"), "none");
+    assert_eq!(g.all_hold_the_same(), all);
 }
 
 /// The user's example, again and again, while the nodes die one after the other.

@@ -10,12 +10,18 @@
 //! two values that anybody compares will ever have the same one.
 //!
 //! The value of an entry starts with its index, its term and N, 8 bytes each.
+//!
+//! The log has a time of its own: the latest one that is in any entry so far. A key has ended when the
+//! log has reached its end, and not before that, whatever any clock says. So it ends at the same place
+//! among the writes for all nodes and for ever. Then it is dropped from memory. `raft.rs` says how the
+//! time gets into the log.
 
+use crate::clock;
 use crate::store::{
-    self, damaged, Batch, Data, Doing, Place, Record, Result, Trouble, Walk, FRONT, NODE_DEL, NODE_FRONT, NODE_NAME,
-    NODE_PUT, NODE_START, NODE_STATE, SUM,
+    self, damaged, Batch, Data, Doing, Place, Record, Result, Trouble, Walk, FRONT, NEVER, NODE_DEL, NODE_FRONT,
+    NODE_NAME, NODE_PUT, NODE_PUT_UNTIL, NODE_START, NODE_STATE, NODE_TIME, NODE_TIMES, SUM,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::ErrorKind;
@@ -107,7 +113,16 @@ fn word_at(bytes: &[u8], i: usize) -> u64 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum What<'a> {
     Put(&'a [u8], &'a [u8]),
+    /// The key ends by itself. Both times are in milliseconds since 1970, `time` is that of the write.
+    PutUntil {
+        key: &'a [u8],
+        value: &'a [u8],
+        time: u64,
+        end: u64,
+    },
     Del(&'a [u8]),
+    /// It is this late now, so some keys have ended.
+    Time(u64),
     /// Each node that begins to decide writes one. In the very first one is a random number for the group.
     Start(&'a [u8]),
 }
@@ -121,15 +136,72 @@ pub struct Entry<'a> {
     pub what: What<'a>,
 }
 
+impl<'a> Entry<'a> {
+    /// The entry in a record of the file. None if the record is something else.
+    fn of(r: Record<'a>) -> Option<Entry<'a>> {
+        if r.kind == NODE_STATE || r.value.len() < NODE_FRONT {
+            return None;
+        }
+        let (front, rest) = r.value.split_at(NODE_FRONT);
+        let what = match r.kind {
+            NODE_PUT => What::Put(r.key, rest),
+            NODE_PUT_UNTIL => {
+                What::PutUntil { key: r.key, value: &rest[NODE_TIMES..], time: word_at(rest, 0), end: word_at(rest, 1) }
+            }
+            NODE_DEL => What::Del(r.key),
+            NODE_TIME => What::Time(word_at(rest, 0)),
+            NODE_START => What::Start(r.key),
+            _ => return None,
+        };
+        Some(Entry { index: word_at(front, 0), term: word_at(front, 1), n: word_at(front, 2), what })
+    }
+
+    /// The kind, key and value for its record. The other way round.
+    fn record(&self) -> (u8, &'a [u8], Vec<u8>) {
+        let (kind, key, times, value): (_, _, &[u64], _) = match &self.what {
+            What::Put(key, value) => (NODE_PUT, *key, &[], *value),
+            What::PutUntil { key, value, time, end } => (NODE_PUT_UNTIL, *key, &[*time, *end], *value),
+            What::Del(key) => (NODE_DEL, *key, &[], &b""[..]),
+            What::Time(time) => (NODE_TIME, &b""[..], &[*time], &b""[..]),
+            What::Start(group) => (NODE_START, *group, &[], &b""[..]),
+        };
+        let mut full = Vec::with_capacity(NODE_FRONT + NODE_TIMES + value.len());
+        for word in [self.index, self.term, self.n].iter().chain(times) {
+            full.extend(word.to_le_bytes());
+        }
+        full.extend(value);
+        (kind, key, full)
+    }
+}
+
 /// An entry that isn't confirmed yet, without its value.
 struct Coming {
     term: u64,
     n: u64,
+    /// The time of the log up to here.
+    time: u64,
     kind: u8,
     key: Vec<u8>,
-    place: Place,
-    /// The hash of the value.
+    /// If it is a `put`.
+    kept: Option<Kept>,
+}
+
+/// What is in memory of a value.
+#[derive(Clone, Copy)]
+pub struct Kept {
+    pub found: Found,
     hash: u64,
+    end: u64,
+}
+
+impl Coming {
+    fn changes(&self) -> bool {
+        self.kept.is_some() || self.kind == NODE_DEL
+    }
+
+    fn ends(&self) -> bool {
+        self.kept.is_some_and(|kept| kept.end != NEVER)
+    }
 }
 
 /// Where the value of a key is: the index of its entry, and the place of that.
@@ -138,8 +210,12 @@ pub type Found = (u64, Place);
 /// The part that is known from reading the file from its start to its end.
 struct Known {
     state: State,
-    /// The confirmed keys, where their values are, and the hashes of these.
-    keys: BTreeMap<Vec<u8>, (Found, u64)>,
+    /// The confirmed keys that haven't ended.
+    keys: BTreeMap<Vec<u8>, Kept>,
+    /// Those of them that will end, sorted by that.
+    ending: BTreeSet<(u64, Vec<u8>)>,
+    /// The time of the log up to the last confirmed entry.
+    commit_time: u64,
     hasher: RandomState,
     /// Term and N of the last confirmed entry, or 0.
     commit_term: u64,
@@ -148,6 +224,8 @@ struct Known {
     group: u64,
     /// What isn't confirmed yet, right behind `state.commit`.
     coming: VecDeque<Coming>,
+    /// How many of them have an end.
+    coming_ends: usize,
     /// The keys that those change, each with the index of the last such entry. Only there from the first
     /// `swap` on until nothing is coming any more.
     changing: Option<HashMap<Vec<u8>, u64>>,
@@ -161,25 +239,41 @@ impl Known {
         self.state.commit + self.coming.len() as u64
     }
 
-    /// Takes in an entry. It isn't confirmed yet.
-    fn add(&mut self, index: u64, coming: Coming) {
+    fn time(&self) -> u64 {
+        self.coming.back().map_or(self.commit_time, |c| c.time)
+    }
+
+    /// Takes in an entry, which is at that place. It isn't confirmed yet.
+    fn add(&mut self, Entry { index, term, n, what }: Entry, place: Place) {
         if index <= self.last() {
             self.coming.truncate((index - self.state.commit - 1) as usize);
+            self.coming_ends = self.coming.iter().filter(|c| c.ends()).count();
             self.changing = None;
             self.marks.split_off(&index);
-            self.marks.insert(index, coming.place);
+            self.marks.insert(index, place);
         } else if index % MARK_EVERY == 1 {
-            self.marks.insert(index, coming.place);
+            self.marks.insert(index, place);
         }
-        if let Some(changing) = self.changing.as_mut().filter(|_| coming.kind != NODE_START) {
+        let keep = |value: &[u8], end| Some(Kept { found: (index, place), hash: self.hasher.hash_one(value), end });
+        let (kind, key, kept, time) = match what {
+            What::Put(key, value) => (NODE_PUT, key, keep(value, NEVER), 0),
+            What::PutUntil { key, value, time, end } => (NODE_PUT_UNTIL, key, keep(value, end), time),
+            What::Del(key) => (NODE_DEL, key, None, 0),
+            What::Time(time) => (NODE_TIME, &b""[..], None, time),
+            What::Start(group) => (NODE_START, group, None, 0),
+        };
+        let coming = Coming { term, n, time: time.max(self.time()), kind, key: key.into(), kept };
+        if let Some(changing) = self.changing.as_mut().filter(|_| coming.changes()) {
             changing.insert(coming.key.clone(), index);
         }
+        self.coming_ends += coming.ends() as usize;
         self.coming.push_back(coming);
     }
 
     /// Confirms the next entry.
     fn confirm(&mut self) {
         let entry = self.coming.pop_front().expect("only what is there gets confirmed");
+        self.coming_ends -= entry.ends() as usize;
         self.state.commit += 1;
         (self.commit_term, self.commit_n) = (entry.term, entry.n);
         if self.coming.is_empty() {
@@ -189,25 +283,43 @@ impl Known {
                 changing.remove(&entry.key);
             }
         }
-        match entry.kind {
-            NODE_PUT => drop(self.keys.insert(entry.key, ((self.state.commit, entry.place), entry.hash))),
-            NODE_DEL => drop(self.keys.remove(&entry.key)),
-            _ if self.state.commit == 1 && entry.key.len() == 8 => self.group = word_at(&entry.key, 0),
-            _ => {}
+        if entry.changes() {
+            let old =
+                if entry.kept.is_some() { self.keys.get(&entry.key).copied() } else { self.keys.remove(&entry.key) };
+            if let Some(Kept { end, .. }) = old.filter(|old| old.end != NEVER) {
+                self.ending.remove(&(end, entry.key.clone()));
+            }
+        }
+        if let Some(kept) = entry.kept {
+            if kept.end != NEVER {
+                self.ending.insert((kept.end, entry.key.clone()));
+            }
+            self.keys.insert(entry.key, kept);
+        } else if entry.kind == NODE_START && self.state.commit == 1 && entry.key.len() == 8 {
+            self.group = word_at(&entry.key, 0);
+        }
+        if entry.time > self.commit_time {
+            self.commit_time = entry.time;
+            while self.ending.first().is_some_and(|(end, _)| *end <= entry.time) {
+                let (_, key) = self.ending.pop_first().expect("it was there");
+                self.keys.remove(&key);
+            }
         }
     }
 
-    /// The hash of the value that a key has after the last entry, whether that is confirmed or not.
-    fn newest(&mut self, key: &[u8]) -> Option<u64> {
+    /// What a key holds after the last entry, whether that is confirmed or not. None if it has ended.
+    fn newest(&mut self, key: &[u8]) -> Option<Kept> {
+        let time = self.time();
         let (first, coming) = (self.state.commit + 1, &self.coming);
         let changing = self.changing.get_or_insert_with(|| {
-            let changes = (first..).zip(coming).filter(|(_, entry)| entry.kind != NODE_START);
+            let changes = (first..).zip(coming).filter(|(_, entry)| entry.changes());
             changes.map(|(index, entry)| (entry.key.clone(), index)).collect()
         });
-        match changing.get(key) {
-            Some(index) => Some(&coming[(index - first) as usize]).filter(|e| e.kind == NODE_PUT).map(|e| e.hash),
-            None => self.keys.get(key).map(|(_, hash)| *hash),
-        }
+        let kept = match changing.get(key) {
+            Some(index) => coming[(index - first) as usize].kept,
+            None => self.keys.get(key).copied(),
+        };
+        kept.filter(|kept| kept.end > time)
     }
 
     /// Takes in a record of the file. The error says what is wrong with it.
@@ -224,15 +336,13 @@ impl Known {
                 }
                 self.state = new;
             }
-            NODE_PUT | NODE_DEL | NODE_START => {
-                let (index, term, n) = (word_at(r.value, 0), word_at(r.value, 1), word_at(r.value, 2));
-                if index <= self.state.commit || index > self.last() + 1 {
+            _ => {
+                let Some(entry) = Entry::of(r) else { return Ok(()) };
+                if entry.index <= self.state.commit || entry.index > self.last() + 1 {
                     return Err("it is out of its order");
                 }
-                let hash = self.hasher.hash_one(&r.value[NODE_FRONT..]);
-                self.add(index, Coming { term, n, kind: r.kind, key: r.key.into(), place, hash });
+                self.add(entry, place);
             }
-            _ => {}
         }
         Ok(())
     }
@@ -243,11 +353,14 @@ fn read_file(path: &Path, write: bool) -> Result<Option<(Data, Known)>> {
     let mut known = Known {
         state: State::new(0, "", 0),
         keys: BTreeMap::new(),
+        ending: BTreeSet::new(),
+        commit_time: 0,
         hasher: RandomState::new(),
         commit_term: 0,
         commit_n: 0,
         group: 0,
         coming: VecDeque::new(),
+        coming_ends: 0,
         changing: None,
         marks: BTreeMap::new(),
     };
@@ -271,17 +384,20 @@ impl Values {
     /// Calls `each` with the key and value of the entry at a place, after checking them.
     pub fn at<T>(&self, (index, place): Found, each: impl FnOnce(&[u8], &[u8]) -> T) -> Result<T> {
         let mut walk = Walk::new(&self.file, &self.path, true, place, 4096);
-        let record = walk.next(u64::MAX)?;
-        if record.kind != NODE_PUT || word_at(record.value, 0) != index {
-            return Err(damaged(&self.path, format!("the record at byte {} isn't the one that was there", place.at)));
+        match Entry::of(walk.next(u64::MAX)?) {
+            Some(Entry { index: i, what: What::Put(key, value) | What::PutUntil { key, value, .. }, .. })
+                if i == index =>
+            {
+                Ok(each(key, value))
+            }
+            _ => Err(damaged(&self.path, format!("the record at byte {} isn't the one that was there", place.at))),
         }
-        Ok(each(record.key, &record.value[NODE_FRONT..]))
     }
 }
 
 /// The confirmed keys of a node that is stopped, for `get` and `scan`.
 pub struct Stopped {
-    keys: BTreeMap<Vec<u8>, (Found, u64)>,
+    keys: BTreeMap<Vec<u8>, Kept>,
     values: Values,
 }
 
@@ -295,13 +411,16 @@ impl Stopped {
             Err(fs::TryLockError::Error(e)) => return Err(e).doing("lock", &path),
             Ok(()) => {}
         }
-        let (data, known) = read_file(&path, false)?.ok_or_else(|| gone(&path))?;
+        let (data, mut known) = read_file(&path, false)?.ok_or_else(|| gone(&path))?;
+        // Some keys may have ended since the last entry.
+        let now = clock::now();
+        known.keys.retain(|_, kept| kept.end > now);
         // What is confirmed is never written over, so the lock isn't needed any more.
         Ok(Stopped { keys: known.keys, values: Values { file: Arc::new(data.file), path: Arc::new(path) } })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.keys.get(key).map(|(found, _)| self.values.at(*found, |_, value| value.to_vec())).transpose()
+        self.keys.get(key).map(|kept| self.values.at(kept.found, |_, value| value.to_vec())).transpose()
     }
 
     /// Calls `each` with every key and value, sorted by key, until it returns an error.
@@ -309,7 +428,7 @@ impl Stopped {
         &self,
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.keys.values().try_for_each(|(found, _)| self.values.at(*found, &mut each)?)
+        self.keys.values().try_for_each(|kept| self.values.at(kept.found, &mut each)?)
     }
 }
 
@@ -412,19 +531,33 @@ impl Log {
         self.known.group
     }
 
+    /// Where the value is that a key has after the last confirmed entry.
     pub fn get(&self, key: &[u8]) -> Option<Found> {
-        self.known.keys.get(key).map(|(found, _)| *found)
+        self.known.keys.get(key).map(|kept| kept.found)
+    }
+
+    /// The time of the log after its last entry.
+    pub fn time(&self) -> u64 {
+        self.known.time()
+    }
+
+    /// Does the key end by that time, and the log doesn't say so yet? Now and then this is true for a key
+    /// that has just got another value.
+    pub fn ends_by(&mut self, key: &[u8], time: u64) -> bool {
+        // As long as no key with an end is coming, it needn't know what is.
+        let kept = if self.known.coming_ends == 0 { self.known.keys.get(key).copied() } else { self.known.newest(key) };
+        kept.is_some_and(|kept| kept.end <= time && kept.end > self.time())
     }
 
     /// Does the key have this value after the last entry, whether that is confirmed or not?
     /// It never waits for the disk, because then the whole group would wait too.
     pub fn holds(&mut self, key: &[u8], value: &[u8]) -> bool {
         self.compared += value.len();
-        self.known.newest(key).is_some_and(|hash| hash == self.known.hasher.hash_one(value))
+        self.known.newest(key).is_some_and(|kept| kept.hash == self.known.hasher.hash_one(value))
     }
 
     #[cfg(test)]
-    pub fn keys(&self) -> &BTreeMap<Vec<u8>, (Found, u64)> {
+    pub fn keys(&self) -> &BTreeMap<Vec<u8>, Kept> {
         &self.known.keys
     }
 
@@ -437,7 +570,7 @@ impl Log {
     /// Adds an entry behind the last one, and says its index and N.
     pub fn add(&mut self, term: u64, what: What) -> (u64, u64) {
         let n = self.known.coming.back().map_or(self.known.commit_n, |c| c.n);
-        let n = n + !matches!(what, What::Start(_)) as u64;
+        let n = n + !matches!(what, What::Start(_) | What::Time(_)) as u64;
         let index = self.known.last() + 1;
         self.put(Entry { index, term, n, what });
         (index, n)
@@ -446,20 +579,10 @@ impl Log {
     /// Adds an entry in place of all from its index on. They mustn't be confirmed.
     pub fn put(&mut self, e: Entry) {
         assert!(e.index > self.known.state.commit && e.index <= self.known.last() + 1);
-        let (kind, key, value) = match e.what {
-            What::Put(key, value) => (NODE_PUT, key, value),
-            What::Del(key) => (NODE_DEL, key, &b""[..]),
-            What::Start(group) => (NODE_START, group, &b""[..]),
-        };
-        let mut full = Vec::with_capacity(NODE_FRONT + value.len());
-        for word in [e.index, e.term, e.n] {
-            full.extend(word.to_le_bytes());
-        }
-        full.extend(value);
-        let place = self.batch.add(Record::of_node(kind, key, &full));
-        let hash = self.known.hasher.hash_one(value);
+        let (kind, key, value) = e.record();
+        let place = self.batch.add(Record::of_node(kind, key, &value));
         self.looked_up.retain(|(_, index)| *index < e.index);
-        self.known.add(e.index, Coming { term: e.term, n: e.n, kind, key: key.into(), place, hash });
+        self.known.add(e, place);
     }
 
     /// Confirms the next entry.
@@ -528,7 +651,7 @@ impl Log {
             // Only the sizes. Whoever reads the entry then checks the whole of it.
             let mut front = [0; FRONT];
             read(&mut front, place.at)?;
-            if matches!(front[0], NODE_PUT | NODE_DEL | NODE_START) {
+            if matches!(front[0], NODE_PUT | NODE_PUT_UNTIL | NODE_DEL | NODE_TIME | NODE_START) {
                 if at == index {
                     break;
                 }
@@ -559,17 +682,12 @@ impl Log {
             }
             let at = walk.place.at;
             let record = walk.next(u64::MAX)?;
-            let what = match record.kind {
-                NODE_PUT => What::Put(record.key, &record.value[NODE_FRONT..]),
-                NODE_DEL => What::Del(record.key),
-                NODE_START => What::Start(record.key),
-                _ => continue,
-            };
-            let e = Entry { index, term: word_at(record.value, 1), n: word_at(record.value, 2), what };
-            if word_at(record.value, 0) != index {
+            let size = record.size();
+            let Some(e) = Entry::of(record) else { continue };
+            if e.index != index {
                 return Err(damaged(&self.path, format!("the record at byte {at} is out of its order")));
             }
-            done += record.size();
+            done += size;
             each(e);
             index += 1;
             if done >= most {
