@@ -28,7 +28,7 @@ fn temp() -> TempDir {
 fn state(dir: &Path) -> Result<State> {
     let scan = scan(dir)?;
     let mut all = BTreeMap::new();
-    scan.each(|k, v| {
+    scan.each(Part::ALL, |k, v| {
         all.insert(k.to_vec(), v.to_vec());
         Ok::<_, Trouble>(())
     })?;

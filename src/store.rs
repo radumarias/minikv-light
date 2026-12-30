@@ -48,6 +48,7 @@ use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Bound;
 use std::os::unix::fs::{fchown, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -681,6 +682,21 @@ pub fn get(dir: &Path, key: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(found.filter(|(_, end)| *end > now).map(|(value, _)| value))
 }
 
+/// Some keys in a row: at most `most` of those that come after a key. An empty one comes before all others.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    pub after: &'a [u8],
+    pub most: usize,
+}
+
+impl Part<'_> {
+    pub const ALL: Part<'static> = Part { after: b"", most: usize::MAX };
+
+    pub fn of<'m, V>(&self, all: &'m BTreeMap<Vec<u8>, V>) -> impl Iterator<Item = (&'m Vec<u8>, &'m V)> + use<'m, V> {
+        all.range::<[u8], _>((Bound::Excluded(self.after), Bound::Unbounded)).take(self.most)
+    }
+}
+
 /// All keys and values at one moment.
 pub struct Scan {
     data: Option<Data>,
@@ -707,13 +723,14 @@ impl Scan {
         self.places.keys().map(Vec::as_slice)
     }
 
-    /// Calls `each` with every key and value, sorted by key, until it returns an error.
+    /// Calls `each` with every key and value of this part, sorted by key, until it returns an error.
     pub fn each<E: From<Trouble>>(
         &self,
+        part: Part,
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let Some(data) = &self.data else { return Ok(()) };
-        for &(place, _) in self.places.values() {
+        for (_, &(place, _)) in part.of(&self.places) {
             // Checked once more, because it is read once more.
             let mut walk = Walk::new(&data.file, &self.path, false, place, BLOCK);
             let record = walk.next(data.head.end)?;

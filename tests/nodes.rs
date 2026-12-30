@@ -585,6 +585,8 @@ fn the_folder_of_a_node() {
     writes.into_iter().for_each(|args| assert_eq!(code(g.local(0, args)), 3));
     assert_eq!(g.local(0, &["get", "a"]).stdout, b"1\n");
     assert_eq!(g.local(0, &["scan"]).stdout, b"a\t1\napple\t1\n");
+    assert_eq!(g.local(0, &["scan", "limit", "1"]).stdout, b"a\t1\n");
+    assert_eq!(g.local(0, &["scan", "after", "a", "limit", "1"]).stdout, b"apple\t1\n");
     assert_eq!(g.local(0, &["count"]).stdout, b"2\n");
     assert_eq!(g.local(0, &["count", "ap"]).stdout, b"1\n");
     assert_eq!(code(g.local(0, &["get", "b"])), 1);

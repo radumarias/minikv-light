@@ -82,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 39] = [
+    let wrong: [&[&str]; 50] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -114,6 +114,17 @@ fn typed_wrong() {
         &["get"],
         &["get", &long_key],
         &["scan", "a"],
+        &["scan", "limit"],
+        &["scan", "after"],
+        &["scan", "limit", "0"],
+        &["scan", "limit", "00"],
+        &["scan", "limit", ""],
+        &["scan", "limit", "-1"],
+        &["scan", "limit", "+1"],
+        &["scan", "limit", "1.5"],
+        &["scan", "after", "a", "limit"],
+        &["scan", "after", "a", "limit", "x"],
+        &["scan", "limit", "2", "after", "a"],
         &["compact", "a"],
         &["batch", "a"],
         &["repair", "a"],
@@ -139,6 +150,7 @@ fn no_store_yet() {
     says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
     says(&run(&dir, &["repair"]), 3, "");
     says(&run(&dir, &["count"]), 0, "0\n");
+    says(&run(&dir, &["scan", "after", "a", "limit", "1"]), 0, "");
     assert!(!dir.exists());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("notes.txt"), "mine").unwrap();
@@ -192,9 +204,17 @@ fn a_damaged_file_stops_every_command() {
     for bad in [&changed[..], &good[..good.len() - 1], &[], b"something else"] {
         fs::write(dir.join(DATA), bad).unwrap();
         let swaps = [&["swap", "a", "1", "2"][..], &["swap", "a", "x", "2"]];
-        for args in [&["put", "a", "1"][..], &["del", "a"], &["get", "a"], &["scan"], &["count", "x"], &["compact"]]
-            .iter()
-            .chain(&swaps)
+        for args in [
+            &["put", "a", "1"][..],
+            &["del", "a"],
+            &["get", "a"],
+            &["scan"],
+            &["scan", "limit", "1"],
+            &["count", "x"],
+            &["compact"],
+        ]
+        .iter()
+        .chain(&swaps)
         {
             let out = run(&dir, args);
             says(&out, 3, "");
@@ -1047,5 +1067,89 @@ fn count_keys() {
     says(&load(&dir, "put é 1\nput è 2\n".as_bytes()), 0, oks(8..=9));
     for (prefix, n) in [(&b"\xc3"[..], 2), ("é".as_bytes(), 1), (b"\xff", 0), (&[b'k'; 5000], 0)] {
         says(&run(&dir, &[OsStr::new("count"), OsStr::from_bytes(prefix)]), 0, format!("{n}\n"));
+    }
+}
+
+#[test]
+fn a_list_in_parts() {
+    let (_top, dir) = store();
+    says(&load(&dir, b"put d 4\nput b 2\nput a 1\nput c 3"), 0, oks(1..=4));
+    let scan = |args: &str| String::from_utf8(run(&dir, &args.split(' ').collect::<Vec<_>>()).stdout).unwrap();
+    assert_eq!(scan("scan limit 2"), "a\t1\nb\t2\n");
+    assert_eq!(scan("scan after b limit 2"), "c\t3\nd\t4\n");
+    says(&run(&dir, &["scan", "after", "d", "limit", "2"]), 0, "");
+    assert_eq!(scan("scan after b"), "c\t3\nd\t4\n");
+    for all in [
+        "scan",
+        "scan limit 4",
+        "scan limit 99999999999999999999999",
+        "scan after ",
+        "scan after  limit 9",
+        "scan after A",
+    ] {
+        assert_eq!(scan(all), "a\t1\nb\t2\nc\t3\nd\t4\n", "{all}");
+    }
+    // A key that isn't there, or that begins like others.
+    assert_eq!(scan("scan after bb limit 007"), "c\t3\nd\t4\n");
+    assert_eq!(scan("scan after ab limit 1"), "b\t2\n");
+    assert_eq!(scan(&format!("scan after {}", "c".repeat(5000))), "d\t4\n");
+
+    // Any bytes, keys that are gone, and keys with the names of the words.
+    says(
+        &load(&dir, b"put \xff\xfe 1\nput \xff 2\nput limit 3\nput after 4\nput e 5 ttl 1\ndel a\nput b\t 6"),
+        0,
+        oks(5..=11),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    let after = |key: &[u8], n: &str| {
+        run(
+            &dir,
+            &[OsStr::new("scan"), OsStr::new("after"), OsStr::from_bytes(key), OsStr::new("limit"), OsStr::new(n)],
+        )
+        .stdout
+    };
+    assert_eq!(after(b"\xff", "3"), b"\xff\xfe\t1\n");
+    assert_eq!(after(b"limit", "1"), b"\xff\t2\n");
+    assert_eq!(scan("scan after after limit 2"), "b\t2\nb\t\t6\n");
+    assert_eq!(after(b"b\t", "3"), b"c\t3\nd\t4\nlimit\t3\n");
+}
+
+/// Part by part, as in the request, while keys come and go. Those that stay all come, once.
+#[test]
+fn all_parts_together_are_the_list() {
+    let (_top, dir) = store();
+    let lines: String = (0..500).map(|i| format!("put k{:03} {i}\n", i * 7 % 500)).collect();
+    assert!(load(&dir, lines.as_bytes()).status.success());
+    let whole = run(&dir, &["scan"]).stdout;
+    for n in [1, 7, 499, 500, 501] {
+        let (mut all, mut last, mut parts) = (Vec::new(), String::new(), 0);
+        loop {
+            let part = run(&dir, &["scan", "after", &last, "limit", &n.to_string()]).stdout;
+            if part.is_empty() {
+                break;
+            }
+            let lines = part.iter().filter(|b| **b == b'\n').count();
+            assert!(lines == n || n != 7 && lines == 500 % n || n == 7 && lines < 7);
+            last = String::from_utf8_lossy(&part).lines().last().unwrap().split('\t').next().unwrap().into();
+            all.extend(part);
+            parts += 1;
+            if n == 7 {
+                let changes =
+                    format!("put k{:03}x new\ndel k{:03}x\ncompact\n", parts * 11 % 500, (parts * 11 + 489) % 500);
+                assert!(load(&dir, changes.as_bytes()).status.success());
+            }
+        }
+        if n == 7 {
+            let stayed = String::from_utf8(all)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.contains('x'))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>();
+            all = stayed.into_bytes();
+            let news: String = (0..500).map(|i| format!("del k{i:03}x\n")).collect();
+            assert!(load(&dir, news.as_bytes()).status.success());
+        }
+        assert!(all == whole, "{n}");
     }
 }

@@ -155,7 +155,7 @@ fn like_a_list() {
             found.insert(k.to_vec(), v.to_vec());
             Ok::<_, Trouble>(())
         };
-        stopped.each(each).unwrap();
+        stopped.each(Part::ALL, each).unwrap();
         assert!(found == keys);
         for key in b'a'..b'f' {
             assert_eq!(stopped.get(&[key]).unwrap().as_ref(), keys.get(&vec![key]));

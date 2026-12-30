@@ -17,10 +17,10 @@ use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
-use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
+use store::{Change, Part, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
 const USAGE: &str = "\
-usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | count [PREFIX] | compact | load | batch | repair | backup FOLDER
+usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan [after KEY] [limit N] | count [PREFIX] | compact | load | batch | repair | backup FOLDER
 or: minikv <dir> node ID ADDR,ADDR,...";
 
 /// The longest line for `load` that can be right, without its line break.
@@ -86,7 +86,10 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
             value.push(b'\n');
             io::stdout().write_all(&value).and_then(|()| io::stdout().flush()).map_err(output)?;
         }
-        [b"scan"] => scan(dir)?,
+        [b"scan"] => scan(dir, Part::ALL)?,
+        [b"scan", b"limit", n] => scan(dir, Part { most: check_limit(n)?, ..Part::ALL })?,
+        [b"scan", b"after", key] => scan(dir, Part { after: key, ..Part::ALL })?,
+        [b"scan", b"after", key, b"limit", n] => scan(dir, Part { after: key, most: check_limit(n)? })?,
         [b"count"] => count(dir, b"")?,
         [b"count", prefix] => count(dir, prefix)?,
         [b"compact"] => {
@@ -139,6 +142,14 @@ fn check_seconds(digits: &[u8]) -> Result<u64, String> {
     number
         .filter(|n| (1..=MAX_SECONDS).contains(n))
         .ok_or_else(|| format!("the seconds behind ttl have to be a whole number from 1 to {MAX_SECONDS}"))
+}
+
+/// How many keys to show. No store has more than a number can hold, so a bigger one means all.
+fn check_limit(digits: &[u8]) -> Result<usize, Stop> {
+    if !is_digits(digits) || digits.iter().all(|b| *b == b'0') {
+        return Err(Stop::Wrong("behind limit there has to be a whole number from 1 on".into()));
+    }
+    Ok(std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()).unwrap_or(usize::MAX))
 }
 
 /// The place of a node, and the list of all addresses.
@@ -201,15 +212,15 @@ fn say_ok(numbers: std::ops::RangeInclusive<u64>) -> Result<(), Stop> {
         .map_err(|e| Stop::Trouble(format!("the write is done, but can't say so on the output: {e}")))
 }
 
-fn scan(dir: &Path) -> Result<(), Stop> {
+fn scan(dir: &Path, part: Part) -> Result<(), Stop> {
     let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
     let line = |key: &[u8], value: &[u8]| {
         [key, b"\t", value, b"\n"].iter().try_for_each(|part| out.write_all(part)).map_err(output)
     };
     if store::is_node(dir)? {
-        Stopped::open(dir)?.each(line)?;
+        Stopped::open(dir)?.each(part, line)?;
     } else {
-        store::scan(dir)?.each(line)?;
+        store::scan(dir)?.each(part, line)?;
     }
     out.flush().map_err(output)
 }

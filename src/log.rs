@@ -18,7 +18,7 @@
 
 use crate::clock;
 use crate::store::{
-    self, damaged, Batch, Data, Doing, Place, Record, Result, Trouble, Walk, FRONT, NEVER, NODE_DEL, NODE_FRONT,
+    self, damaged, Batch, Data, Doing, Part, Place, Record, Result, Trouble, Walk, FRONT, NEVER, NODE_DEL, NODE_FRONT,
     NODE_NAME, NODE_PUT, NODE_PUT_UNTIL, NODE_START, NODE_STATE, NODE_TIME, NODE_TIMES, SUM,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -440,12 +440,13 @@ impl Stopped {
         self.keys.keys().map(Vec::as_slice)
     }
 
-    /// Calls `each` with every key and value, sorted by key, until it returns an error.
+    /// Calls `each` with every key and value of this part, sorted by key, until it returns an error.
     pub fn each<E: From<Trouble>>(
         &self,
+        part: Part,
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.keys.values().try_for_each(|kept| self.values.at(kept.found, &mut each)?)
+        part.of(&self.keys).try_for_each(|(_, kept)| self.values.at(kept.found, &mut each)?)
     }
 
     /// Calls `each` with every key as a record for an ordinary store, in the order in which they were written.
