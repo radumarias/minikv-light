@@ -1,0 +1,826 @@
+//! A whole group in one thread, with a network, clocks and disks that do what they like.
+
+use super::*;
+use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
+use std::collections::HashMap;
+use tempfile::TempDir;
+
+const SECOND: Time = 1000 * MS;
+
+enum Come {
+    Link(usize, bool),
+    NewWay(usize),
+    Message(usize, u64, Message),
+    Request(Origin, Request),
+}
+
+struct Node {
+    dir: TempDir,
+    folder: u64,
+    raft: Option<Raft>,
+    inbox: Vec<Come>,
+    /// It does nothing before that, because its disk is slow or somebody stopped it.
+    busy: Time,
+    wake: Time,
+    /// How far its clock is ahead.
+    ahead: Time,
+}
+
+/// The connection on which one node sends to another.
+#[derive(Clone, Default)]
+struct Wire {
+    up: bool,
+    /// Somebody has cut it.
+    cut: bool,
+    retry_at: Time,
+    on_way: VecDeque<(Time, u64, Message)>,
+}
+
+/// What a client asked for and got.
+#[derive(Debug, Clone)]
+struct Op {
+    connection: u64,
+    request: Request,
+    start: Time,
+    end: Option<(Time, Answer<Option<Vec<u8>>>)>,
+    node: usize,
+}
+
+struct World {
+    rng: StdRng,
+    now: Time,
+    nodes: Vec<Node>,
+    wires: Vec<Vec<Wire>>,
+    ops: Vec<Op>,
+    /// The operations without an answer. The number of a line is that of its operation.
+    open: Vec<usize>,
+    told: Vec<(usize, String)>,
+    /// Now and then something takes long, or goes wrong.
+    wild: bool,
+}
+
+fn list(nodes: usize) -> String {
+    (0..nodes).map(|i| format!("n{i}:1")).collect::<Vec<_>>().join(",")
+}
+
+impl World {
+    fn new(seed: u64, nodes: usize) -> World {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let node = |rng: &mut StdRng| Node {
+            dir: tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir()).unwrap(),
+            folder: rng.random(),
+            raft: None,
+            inbox: Vec::new(),
+            busy: 0,
+            wake: Time::MAX,
+            ahead: rng.random_range(1..100) * SECOND,
+        };
+        World {
+            nodes: (0..nodes).map(|_| node(&mut rng)).collect(),
+            wires: vec![vec![Wire::default(); nodes]; nodes],
+            rng,
+            now: 0,
+            ops: Vec::new(),
+            open: Vec::new(),
+            told: Vec::new(),
+            wild: false,
+        }
+    }
+
+    fn all(&self) -> std::ops::Range<usize> {
+        0..self.nodes.len()
+    }
+
+    fn start(&mut self, i: usize) {
+        let count = self.nodes.len();
+        let node = &mut self.nodes[i];
+        assert!(node.raft.is_none());
+        let log = Log::open(node.dir.path(), i, &list(count), node.folder).unwrap();
+        node.raft = Some(Raft::new(log, count, self.rng.random(), self.now + node.ahead));
+        (node.busy, node.wake) = (self.now, self.now);
+        node.inbox.clear();
+    }
+
+    fn stop(&mut self, i: usize) {
+        self.nodes[i].raft = None;
+        self.nodes[i].wake = Time::MAX;
+        for other in self.all() {
+            self.unlink(i, other);
+            self.unlink(other, i);
+        }
+        let open = std::mem::take(&mut self.open);
+        self.open = open.into_iter().filter(|op| self.ops[*op].node != i).collect();
+    }
+
+    /// Takes everything away that is in the folder of a node.
+    fn wipe(&mut self, i: usize) {
+        self.stop(i);
+        self.nodes[i].dir = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir()).unwrap();
+        self.nodes[i].folder = self.rng.random();
+    }
+
+    fn unlink(&mut self, from: usize, to: usize) {
+        let wire = &mut self.wires[from][to];
+        wire.retry_at = self.now + self.rng.random_range(100..300) * MS;
+        if std::mem::take(&mut wire.up) {
+            // Some of what was on its way may still arrive.
+            let left = self.rng.random_range(0..=wire.on_way.len());
+            wire.on_way.truncate(left);
+            if self.nodes[from].raft.is_some() {
+                self.comes(from, Come::Link(to, false));
+            }
+        }
+    }
+
+    fn comes(&mut self, to: usize, what: Come) {
+        let node = &mut self.nodes[to];
+        node.inbox.push(what);
+        node.wake = node.wake.min(self.now.max(node.busy));
+    }
+
+    fn ask(&mut self, node: usize, connection: u64, request: Request) -> usize {
+        self.ops.push(Op { connection, request: request.clone(), start: self.now, end: None, node });
+        let op = self.ops.len() - 1;
+        if self.nodes[node].raft.is_some() {
+            self.open.push(op);
+            self.comes(node, Come::Request((connection, op as u64), request));
+        }
+        op
+    }
+
+    fn run_until(&mut self, end: Time) {
+        loop {
+            let mut next = self.nodes.iter().map(|n| n.wake).min().unwrap();
+            let mut who = None;
+            for from in self.all() {
+                for to in self.all() {
+                    let (wire, alive) = (&self.wires[from][to], |i: usize| self.nodes[i].raft.is_some());
+                    let at = match wire.on_way.front() {
+                        Some(m) => m.0,
+                        None if !wire.up && !wire.cut && from != to && alive(from) && alive(to) => wire.retry_at,
+                        None => continue,
+                    };
+                    if at < next {
+                        (next, who) = (at, Some((from, to)));
+                    }
+                }
+            }
+            if next >= end {
+                self.now = end;
+                return;
+            }
+            self.now = self.now.max(next);
+            if let Some((from, to)) = who {
+                let wire = &mut self.wires[from][to];
+                if let Some((_, group, message)) = wire.on_way.pop_front() {
+                    if self.nodes[to].raft.is_some() {
+                        self.comes(to, Come::Message(from, group, message));
+                    }
+                } else {
+                    wire.up = true;
+                    self.comes(from, Come::Link(to, true));
+                    self.comes(to, Come::NewWay(from));
+                }
+            } else {
+                let i = self.all().min_by_key(|i| self.nodes[*i].wake).unwrap();
+                self.step(i);
+            }
+        }
+    }
+
+    /// One turn of the main thread of a node.
+    fn step(&mut self, i: usize) {
+        let node = &mut self.nodes[i];
+        let raft = node.raft.as_mut().unwrap();
+        let now = self.now + node.ahead;
+        for what in node.inbox.drain(..) {
+            match what {
+                Come::Link(to, up) => raft.link(to, up),
+                Come::NewWay(from) => raft.new_way(from),
+                Come::Message(from, group, message) => raft.message(now, from, group, message).unwrap(),
+                Come::Request(origin, request) => raft.request(now, origin, request),
+            }
+        }
+        let out = raft.finish(now).unwrap();
+        let group = raft.log().group();
+        assert!(raft.wake_at() > now, "it would never rest");
+        // Writing takes a moment, and sometimes much longer.
+        let long = self.wild && self.rng.random_ratio(1, 3000);
+        let slow = if long { self.rng.random_range(100..4000) * MS } else { self.rng.random_range(50..3000) };
+        node.busy = self.now + slow;
+        node.wake = node.busy.max(raft.wake_at() - node.ahead);
+        if self.wild && self.rng.random_ratio(1, 20_000) {
+            return self.stop(i); // it was safe on the disk, but nobody hears of it
+        }
+        for out in out {
+            match out {
+                Out::Send(to, message) => {
+                    let wire = &mut self.wires[i][to];
+                    if wire.up {
+                        // As in the real program: the others can read it, and nothing is lost but order.
+                        let bytes = crate::wire::encode(group, &message);
+                        let (group, message) = crate::wire::decode(&bytes[16..]).unwrap();
+                        let long = self.wild && self.rng.random_ratio(1, 2000);
+                        let way = if long { self.rng.random_range(100..5000) * MS } else { 0 };
+                        let at = node.busy + way + self.rng.random_range(50..2000);
+                        let at = wire.on_way.back().map_or(at, |last| last.0.max(at));
+                        wire.on_way.push_back((at, group, message));
+                    }
+                }
+                Out::Answer((connection, op), answer) => {
+                    let op = op as usize;
+                    let at = self.open.iter().position(|o| *o == op).expect("each gets one answer");
+                    self.open.remove(at);
+                    assert_eq!(self.ops[op].connection, connection);
+                    let values = node.raft.as_ref().unwrap().log().values();
+                    let answer = match answer {
+                        Answer::Ok(n) => Answer::Ok(n),
+                        Answer::Value(found) => Answer::Value(Some(values.at(found, |_, v| v.to_vec()).unwrap())),
+                        Answer::Nothing => Answer::Nothing,
+                        Answer::Retry => Answer::Retry,
+                    };
+                    self.ops[op].end = Some((node.busy, answer));
+                }
+                Out::Tell(text) => self.told.push((i, text)),
+            }
+        }
+    }
+
+    fn state(&self, i: usize) -> Option<&State> {
+        self.nodes[i].raft.as_ref().map(|r| r.log().state())
+    }
+
+    fn has_all_it_had(&self, i: usize) -> bool {
+        let log = self.nodes[i].raft.as_ref().map(|r| r.log());
+        log.is_some_and(|log| log.state().member && log.last() >= log.state().floor)
+    }
+
+    fn random_node(&mut self) -> usize {
+        self.rng.random_range(0..self.nodes.len())
+    }
+
+    fn some_requests(&mut self) {
+        let (node, connection) = (self.random_node(), self.rng.random());
+        for _ in 0..*[1, 1, 1, 2, 5].choose(&mut self.rng).unwrap() {
+            let key = vec![self.rng.random_range(b'a'..b'd')];
+            let request = match self.rng.random_range(0..10) {
+                0..=4 => Request::Get(key),
+                5 => Request::Del(key),
+                _ => {
+                    let len = if self.rng.random_ratio(1, 50) { 400_000 } else { 0 };
+                    Request::Put(key, [format!("{}.", self.ops.len()).as_bytes(), &vec![b'v'; len]].concat())
+                }
+            };
+            self.ask(node, connection, request);
+        }
+    }
+
+    fn some_trouble(&mut self) {
+        let (i, j) = (self.random_node(), self.random_node());
+        match self.rng.random_range(0..12) {
+            0 | 1 => self.unlink(i, j),
+            2 => {
+                self.wires[i][j].cut = true;
+                self.unlink(i, j);
+            }
+            3 => {
+                for other in self.all() {
+                    for (a, b) in [(i, other), (other, i)] {
+                        self.wires[a][b].cut = true;
+                        self.unlink(a, b);
+                    }
+                }
+            }
+            4 | 5 => self.wires.iter_mut().flatten().for_each(|w| w.cut = false),
+            6 => self.stop(i),
+            7..=10 => {
+                let stopped: Vec<_> = self.all().filter(|i| self.nodes[*i].raft.is_none()).collect();
+                if let Some(i) = stopped.choose(&mut self.rng) {
+                    self.start(*i);
+                }
+            }
+            _ => {
+                let others: Vec<_> = self.all().filter(|o| *o != i).collect();
+                let all_know = |o: &usize| self.state(*o).is_some_and(|s| s.known[i] != 0) && self.has_all_it_had(*o);
+                if !others.is_empty() && others.iter().all(all_know) {
+                    self.wipe(i);
+                    self.start(i);
+                }
+            }
+        }
+    }
+
+    /// Everything works again for these nodes, and the others are gone.
+    fn only(&mut self, nodes: &[usize]) {
+        for i in self.all() {
+            match (nodes.contains(&i), self.nodes[i].raft.is_some()) {
+                (true, false) => self.start(i),
+                (false, true) => self.stop(i),
+                _ => {}
+            }
+        }
+        self.wires.iter_mut().flatten().for_each(|w| w.cut = false);
+    }
+
+    /// How long until a client that asks one node after the other gets a real answer.
+    fn time_to_answer(&mut self, nodes: &[usize]) -> Time {
+        let start = self.now;
+        for i in 0.. {
+            let node = nodes[i % nodes.len()];
+            let write = Request::Put(b"a".into(), format!("{}.", self.ops.len()).into());
+            let op = self.ask(node, 1 << 63 | i as u64, if i % 2 == 0 { write } else { Request::Get(b"a".into()) });
+            while self.ops[op].end.is_none() {
+                self.run_until(self.now + 10 * MS);
+                assert!(self.now < start + 10 * SECOND, "no answer");
+            }
+            if self.ops[op].end.as_ref().unwrap().1 != Answer::Retry {
+                break;
+            }
+            assert!(self.now < start + 10 * SECOND, "only retry");
+        }
+        self.now - start
+    }
+
+    /// Lets the group come to rest, and then checks what the clients got.
+    fn check(&mut self) {
+        let all: Vec<_> = self.all().collect();
+        self.wild = false;
+        self.only(&all);
+        self.time_to_answer(&all);
+        self.run_until(self.now + 10 * SECOND);
+        assert!(self.open.is_empty());
+        let logs: Vec<Vec<(u64, Request)>> = all.iter().map(|i| self.log_of(*i)).collect();
+        assert!(logs.iter().all(|log| *log == logs[0]), "the logs are different");
+        check_answers(&self.ops, &logs[0]);
+    }
+
+    /// The writes in the log of a node, with their numbers.
+    fn log_of(&self, i: usize) -> Vec<(u64, Request)> {
+        let raft = self.nodes[i].raft.as_ref().unwrap();
+        assert_eq!(raft.log().state().commit, raft.log().last().1);
+        let mut log = Vec::new();
+        let read = raft.log().read(1, u64::MAX, |e| {
+            let request = match e.what {
+                What::Put(k, v) => Request::Put(k.into(), v.into()),
+                What::Del(k) => Request::Del(k.into()),
+                What::Start(_) => return,
+            };
+            log.push((e.n, request));
+        });
+        read.unwrap();
+        log
+    }
+}
+
+/// Is there one order that explains all answers? The log gives the order of the writes. Each
+/// operation gets the earliest place in it that isn't before one that had ended when it began, or
+/// that came earlier on the same connection.
+fn check_answers(ops: &[Op], log: &[(u64, Request)]) {
+    let mut places = HashMap::new(); // the values are all different
+    for (i, (n, request)) in log.iter().enumerate() {
+        assert_eq!(*n, i as u64 + 1);
+        if let Request::Put(_, value) = request {
+            assert!(places.insert(value, i + 1).is_none(), "written twice");
+        }
+    }
+    // What a key holds after so many writes.
+    type Steps<'a> = Vec<(usize, Option<&'a Vec<u8>>)>;
+    let mut history: HashMap<&[u8], Steps> = HashMap::new();
+    for (i, (_, request)) in log.iter().enumerate() {
+        let (Request::Put(key, _) | Request::Del(key) | Request::Get(key)) = request;
+        let value = if let Request::Put(_, value) = request { Some(value) } else { None };
+        history.entry(key).or_insert_with(|| vec![(0, None)]).push((i + 1, value));
+    }
+
+    let mut done: Vec<(Time, usize)> = Vec::new(); // when it ended, and its place
+    let mut last_of: HashMap<u64, usize> = HashMap::new();
+    for op in ops {
+        let after = done.iter().filter(|(end, _)| *end < op.start).map(|(_, place)| *place).max().unwrap_or(0);
+        let after = after.max(last_of.get(&op.connection).copied().unwrap_or(0));
+        let place = match (&op.request, &op.end) {
+            (Request::Put(_, value), end) => {
+                let place = places.get(value).copied();
+                if let Some((_, Answer::Ok(n))) = end {
+                    assert_eq!(place, Some(*n as usize), "a confirmed write is gone: {op:?}");
+                }
+                match place {
+                    Some(place) => place,
+                    None => continue,
+                }
+            }
+            (Request::Del(key), Some((_, Answer::Ok(n)))) => {
+                assert!(matches!(&log[*n as usize - 1].1, Request::Del(k) if k == key));
+                *n as usize
+            }
+            (Request::Get(key), Some((_, answer @ (Answer::Value(_) | Answer::Nothing)))) => {
+                let found = if let Answer::Value(value) = answer { value.as_ref() } else { None };
+                let none = vec![(0, None)];
+                let steps = history.get(&key[..]).unwrap_or(&none);
+                let ends = steps.iter().skip(1).map(|s| s.0).chain([usize::MAX]);
+                let fits = steps.iter().zip(ends).find(|(s, end)| s.1 == found && *end > after);
+                let ((start, _), _) = fits.unwrap_or_else(|| panic!("an old value came back: {op:?}"));
+                after.max(*start)
+            }
+            _ => continue,
+        };
+        assert!(place >= after, "out of order: {op:?} has the place {place}, but comes after {after}");
+        last_of.insert(op.connection, place);
+        // Also a write with `retry` has happened before that answer, or never.
+        if let Some((end, _)) = op.end {
+            done.push((end, place));
+        }
+    }
+}
+
+fn wild_times(seeds: std::ops::Range<u64>) {
+    let (mut real, mut wiped, mut longest) = (0, 0, 0);
+    for seed in seeds {
+        let nodes = [3, 5, 3, 2, 3, 4, 7, 1][seed as usize % 8];
+        let mut w = World::new(seed, nodes);
+        w.wild = true;
+        for i in w.all() {
+            if w.rng.random_ratio(2, 3) {
+                w.start(i);
+            }
+        }
+        for _ in 0..400 {
+            let wait = w.rng.random_range(0..150) * MS;
+            w.run_until(w.now + wait);
+            if w.rng.random_ratio(1, 6) {
+                w.some_trouble();
+            }
+            w.some_requests();
+        }
+        // Everybody gets to know everything that went before. Then it is enough if more than half are there.
+        w.wild = false;
+        let mut some: Vec<_> = w.all().collect();
+        w.only(&some);
+        w.time_to_answer(&some);
+        w.run_until(w.now + 5 * SECOND);
+        assert!(some.iter().all(|i| w.has_all_it_had(*i)));
+        while some.len() > nodes / 2 + 1 {
+            some.remove(w.rng.random_range(0..some.len()));
+        }
+        w.only(&some);
+        longest = longest.max(w.time_to_answer(&some));
+        w.check();
+        real += w.ops.iter().filter(|op| op.end.as_ref().is_some_and(|e| e.1 != Answer::Retry)).count();
+        wiped += w.told.iter().filter(|t| t.1.contains("took part before. It gets")).count();
+    }
+    assert!(real > 3000 && wiped > 0, "{real} {wiped}");
+    assert!(longest < 6 * SECOND, "{longest}");
+}
+
+#[test]
+fn wild_times_1() {
+    wild_times(0..40);
+}
+
+#[test]
+fn wild_times_2() {
+    wild_times(40..80);
+}
+
+#[test]
+fn wild_times_3() {
+    wild_times(80..120);
+}
+
+#[test]
+fn wild_times_4() {
+    wild_times(120..160);
+}
+
+/// A group in which all is well, with a key in it.
+fn good_group(seed: u64, nodes: usize) -> World {
+    let mut w = World::new(seed, nodes);
+    let all: Vec<_> = w.all().collect();
+    w.only(&all);
+    w.time_to_answer(&all);
+    w.run_until(w.now + 2 * SECOND);
+    w
+}
+
+fn leader(w: &World) -> usize {
+    let leads = |i: &usize| w.nodes[*i].raft.as_ref().is_some_and(|r| matches!(r.role, Role::Leader(_)));
+    w.all().rfind(leads).unwrap()
+}
+
+#[test]
+fn a_new_group_starts_with_more_than_half() {
+    for nodes in 1..=7 {
+        let mut w = World::new(nodes as u64, nodes);
+        let some: Vec<_> = (0..nodes / 2 + 1).collect();
+        w.only(&some);
+        assert!(w.time_to_answer(&some) < 7 * SECOND);
+        // One of them goes away, and one that was never there comes.
+        if nodes > 2 {
+            let some: Vec<_> = (1..nodes / 2 + 2).collect();
+            w.only(&some);
+            assert!(w.time_to_answer(&some) < 8 * SECOND);
+        }
+        w.check();
+        assert_eq!(w.ops.iter().filter(|op| matches!(op.end, Some((_, Answer::Ok(1))))).count(), 1);
+    }
+}
+
+#[test]
+fn nothing_works_with_half_or_less() {
+    for nodes in 2..=7 {
+        let mut w = good_group(nodes as u64, nodes);
+        let some: Vec<_> = (0..nodes / 2).collect();
+        w.only(&some);
+        w.run_until(w.now + 3 * SECOND);
+        for node in some {
+            let put = w.ask(node, 1, Request::Put(b"b".into(), format!("no {node}").into()));
+            let get = w.ask(node, 2, Request::Get(b"a".into()));
+            w.run_until(w.now + 5 * SECOND);
+            for op in [put, get] {
+                assert!(matches!(w.ops[op].end, Some((_, Answer::Retry))));
+            }
+        }
+        w.check();
+    }
+}
+
+/// An empty folder where there was a full one: the node may not help to forget what it had confirmed.
+#[test]
+fn a_node_that_lost_its_folder() {
+    for seed in 0..60 {
+        let nodes = [3, 2, 5, 4, 3][seed as usize % 5];
+        let mut w = good_group(seed, nodes);
+        // `behind` misses a write that the others have confirmed, `lost` loses its folder, and
+        // whoever else has the write goes away as soon as the new folder is there.
+        let others: Vec<_> = w.all().filter(|i| *i != leader(&w)).collect();
+        let (lost, behind) = (others[0], if nodes > 2 { others[1] } else { leader(&w) });
+        let has: Vec<_> = w.all().filter(|i| nodes == 2 || *i != behind).take(nodes / 2 + 1).collect();
+        let has = if has.contains(&lost) { has } else { [&has[1..], &[lost]].concat() };
+        let has = if has.contains(&leader(&w)) { has } else { [&has[1..], &[leader(&w)]].concat() };
+        w.only(&has);
+        w.time_to_answer(&has);
+        w.wipe(lost);
+        let all: Vec<_> = w.all().collect();
+        w.only(&all);
+        let wait = w.rng.random_range(0..1500) * MS;
+        w.run_until(w.now + wait);
+        let rest: Vec<_> = w.all().filter(|i| *i == lost || !has.contains(i)).collect();
+        w.only(&rest);
+        for _ in 0..20 {
+            w.some_requests();
+            w.run_until(w.now + 200 * MS);
+        }
+        w.check();
+        assert!(w.told.iter().any(|t| t.0 == lost && t.1.contains("took part before")));
+    }
+}
+
+#[test]
+fn an_empty_node_waits_for_all_that_may_remember_it() {
+    let mut w = good_group(1, 3);
+    let lost = leader(&w);
+    w.wipe(lost);
+    let other = (lost + 1) % 3;
+    w.only(&[lost, other]);
+    w.run_until(w.now + 20 * SECOND);
+    assert!(!w.state(lost).unwrap().member);
+    let told: Vec<_> = w.told.iter().filter(|t| t.1.contains("waits for")).collect();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0 == lost && told[0].1.ends_with(&format!("It waits for node {}", (lost + 2) % 3)));
+    w.check();
+}
+
+/// Two groups that got mixed up: nobody takes over what doesn't belong to it.
+#[test]
+fn another_group_is_left_alone() {
+    let mut w = good_group(3, 3);
+    let kept = leader(&w);
+    let others: Vec<_> = w.all().filter(|i| *i != kept).collect();
+    w.stop(kept);
+    others.iter().for_each(|i| w.wipe(*i));
+    w.only(&others);
+    w.time_to_answer(&others);
+    w.run_until(w.now + SECOND);
+    let n = w.log_of(others[0]).len();
+    w.only(&[0, 1, 2]);
+    w.run_until(w.now + 10 * SECOND);
+    assert!(w.told.iter().any(|t| t.1.contains("another group")));
+    assert_eq!((w.log_of(others[0]).len(), w.log_of(others[1]).len()), (n, n));
+    assert_eq!(w.nodes[kept].raft.as_ref().unwrap().log().keys().len(), 1);
+}
+
+/// If others have lost confirmed writes against all rules, whoever still has them says so.
+#[test]
+fn lost_writes_are_noticed() {
+    let mut w = good_group(4, 3);
+    let kept = leader(&w);
+    let others: Vec<_> = w.all().filter(|i| *i != kept).collect();
+    // Both others go back to an older state of their folders.
+    w.only(&[]);
+    let old: Vec<_> =
+        others.iter().map(|i| std::fs::read(w.nodes[*i].dir.path().join(crate::store::NODE_NAME)).unwrap()).collect();
+    w.only(&[0, 1, 2]);
+    for _ in 0..3 {
+        w.time_to_answer(&[0, 1, 2]);
+    }
+    w.run_until(w.now + 3 * SECOND);
+    w.only(&[]);
+    for (i, old) in others.iter().zip(old) {
+        std::fs::write(w.nodes[*i].dir.path().join(crate::store::NODE_NAME), old).unwrap();
+    }
+    w.only(&others);
+    w.time_to_answer(&others);
+    let raft = w.nodes[others[0]].raft.as_ref().unwrap();
+    let (state, last) = (raft.log().state().clone(), raft.log().last());
+    w.start(kept);
+    let mut entries = Vec::new();
+    let from = w.nodes[others[0]].raft.as_ref().unwrap();
+    from.log().read(1, u64::MAX, |e| crate::wire::write_entry(&mut entries, &e)).unwrap();
+    let raft = w.nodes[kept].raft.as_mut().unwrap();
+    let message = Message::Append {
+        term: state.term + 9,
+        at: 1,
+        before: (0, 0),
+        entries: Arc::new(entries),
+        commit: 0,
+        last: last.1,
+        known: state.known,
+    };
+    let trouble = raft.message(w.now + 1000 * SECOND, others[0], 0, message).unwrap_err();
+    assert!(trouble.0.contains("must have lost"), "{}", trouble.0);
+}
+
+/// All that comes together is written and sent together.
+#[test]
+fn many_requests_share_the_work() {
+    let mut w = good_group(5, 3);
+    let leader = leader(&w);
+    let start = w.now;
+    for i in 0..1000u32 {
+        let put = Request::Put(vec![b'a' + (i % 7) as u8], format!("x{}.", w.ops.len()).into());
+        w.ask(leader, 5, if i % 2 == 0 { put } else { Request::Get(vec![b'a' + (i % 7) as u8]) });
+    }
+    w.run_until(w.now + SECOND);
+    let end = w.ops.iter().map(|op| op.end.as_ref().unwrap().0).max().unwrap();
+    assert!(end - start < 50 * MS, "{}", end - start);
+    w.check();
+}
+
+/// The old leader is cut off and doesn't know it yet, while the others have a new one.
+#[test]
+fn an_old_leader_tells_nothing_old() {
+    let mut late = 0;
+    for seed in 0..40 {
+        let mut w = good_group(seed, 3);
+        let old = leader(&w);
+        let new: Vec<_> = w.all().filter(|i| *i != old).collect();
+        for i in &new {
+            for (a, b) in [(old, *i), (*i, old)] {
+                w.wires[a][b].cut = true;
+                // The connection still seems to be there, but nothing arrives.
+                if w.rng.random() {
+                    w.wires[a][b].on_way.push_back((
+                        w.now + 60 * SECOND,
+                        0,
+                        Message::Join { folder: 1, register: false },
+                    ));
+                } else {
+                    w.unlink(a, b);
+                }
+            }
+        }
+        let start = w.now;
+        while w.now < start + 3 * SECOND {
+            w.ask(old, 1, Request::Get(b"a".into()));
+            for i in &new {
+                let put = Request::Put(b"a".into(), format!("{}.", w.ops.len()).into());
+                w.ask(*i, 2 + *i as u64, put);
+            }
+            w.run_until(w.now + 10 * MS);
+        }
+        let first = w.ops.iter().filter(|op| op.node != old && matches!(op.end, Some((_, Answer::Ok(n))) if n > 1));
+        let first = first.map(|op| op.end.as_ref().unwrap().0).min().unwrap();
+        late += w.ops.iter().filter(|op| op.node == old && op.start > first).count();
+        for from in w.all() {
+            for to in w.all() {
+                w.unlink(from, to);
+                w.wires[from][to].on_way.clear();
+            }
+        }
+        w.check();
+    }
+    assert!(late > 100);
+}
+
+/// It may have voted in the term that the others are in, so it doesn't vote there again.
+#[test]
+fn an_empty_node_votes_only_once() {
+    let mut w = good_group(6, 3);
+    let leader = leader(&w);
+    let (lost, other) = ((leader + 1) % 3, (leader + 2) % 3);
+    w.wipe(lost);
+    w.only(&[0, 1, 2]);
+    while !w.state(lost).is_some_and(|s| s.member) {
+        w.run_until(w.now + MS);
+    }
+    let term = w.state(lost).unwrap().term;
+    assert_eq!(term, w.state(leader).unwrap().term);
+    let raft = w.nodes[lost].raft.as_mut().unwrap();
+    for (term, last, right) in [(term, (term, 99), false), (term + 1, (0, 0), false), (term + 2, (term, 99), true)] {
+        raft.message(0, other, 0, Message::Vote { pre: false, term, last }).unwrap();
+        assert!(matches!(raft.out.pop(), Some(Out::Send(_, Message::Voted { yes, .. })) if yes == right));
+    }
+}
+
+/// A single node of three. The test plays the two others.
+fn alone(entries: &[(u64, &str)]) -> (TempDir, Raft) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Log::open(dir.path(), 0, &list(3), 5).unwrap();
+    log.state_mut().member = true;
+    for (term, value) in entries {
+        log.state_mut().term = *term;
+        log.add(*term, What::Put(b"a", value.as_bytes()));
+    }
+    let mut raft = Raft::new(log, 3, 1, 0);
+    raft.link(1, true);
+    raft.link(2, true);
+    (dir, raft)
+}
+
+/// More than half may have an entry of an older term, and still another leader may take it back.
+#[test]
+fn old_entries_count_only_with_a_new_one() {
+    let (_dir, mut raft) = alone(&[(1, "x")]);
+    raft.finish(2 * SECOND).unwrap();
+    for (pre, term) in [(true, 2), (false, 2)] {
+        raft.message(2 * SECOND, 1, 0, Message::Voted { pre, term, yes: true }).unwrap();
+    }
+    raft.finish(2 * SECOND).unwrap();
+    assert_eq!(raft.log().last(), (2, 2));
+    for (index, commit) in [(1, 0), (2, 2)] {
+        raft.message(2 * SECOND, 1, 0, Message::Appended { term: 2, at: 2 * SECOND, fits: true, index }).unwrap();
+        raft.finish(2 * SECOND).unwrap();
+        assert_eq!(raft.log().state().commit, commit);
+    }
+}
+
+/// As long as there may be a leader that can still take a write, nobody hears `retry` for it.
+#[test]
+fn retry_comes_only_when_it_is_decided() {
+    let retries = |raft: &mut Raft, now| {
+        let out = raft.finish(now).unwrap();
+        out.iter().filter(|o| matches!(o, Out::Answer(_, Answer::Retry))).count()
+    };
+    let beat = |term| Message::Append {
+        term,
+        at: 1,
+        before: (0, 0),
+        entries: Arc::default(),
+        commit: 0,
+        last: 0,
+        known: [0; MAX_NODES],
+    };
+    for way in 0..3 {
+        let (_dir, mut raft) = alone(&[]);
+        raft.message(0, 1, 0, beat(1)).unwrap();
+        raft.request(0, (1, 1), Request::Put(b"a".into(), b"1".into()));
+        assert_eq!(retries(&mut raft, 0), 0);
+        // Somebody wants to be the next leader, or the connection breaks.
+        match way {
+            0 => raft.message(MS, 2, 0, Message::Vote { pre: false, term: 2, last: (0, 0) }).unwrap(),
+            1 => raft.link(1, false),
+            _ => raft.new_way(1),
+        }
+        assert_eq!(retries(&mut raft, TOO_OLD), 0);
+        if way == 0 {
+            raft.message(TOO_OLD, 2, 0, beat(2)).unwrap();
+            assert_eq!(retries(&mut raft, TOO_OLD), 1);
+        } else {
+            assert!(raft.wake_at() <= SURELY_TOO_OLD);
+            assert_eq!(retries(&mut raft, SURELY_TOO_OLD), 1);
+        }
+    }
+}
+
+/// A node was stopped and started again, and then an answer comes for a request of its earlier run.
+#[test]
+fn answers_to_an_earlier_run_dont_count() {
+    let mut w = good_group(7, 3);
+    let node = (leader(&w) + 1) % 3;
+    let ask = |w: &mut World, request| {
+        w.ask(node, 1, request);
+        w.step(node);
+        let mut sent = w.wires[node].iter().filter_map(|wire| wire.on_way.back());
+        let pass = sent.find_map(|m| if let Message::Pass { id, .. } = m.2 { Some(id) } else { None });
+        pass.unwrap()
+    };
+    let old = ask(&mut w, Request::Put(b"a".into(), b"1".into()));
+    w.stop(node);
+    w.start(node);
+    w.run_until(w.now + SECOND);
+    let new = ask(&mut w, Request::Get(b"a".into()));
+    let raft = w.nodes[node].raft.as_mut().unwrap();
+    assert!(old != new && raft.passed_on.contains_key(&new));
+    let leader = raft.leader.unwrap();
+    raft.message(1000 * SECOND, leader, 0, Message::Passed { id: old, answer: Answer::Ok(1) }).unwrap();
+    assert!(raft.passed_on.contains_key(&new));
+}

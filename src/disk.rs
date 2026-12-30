@@ -71,6 +71,8 @@ pub mod trace {
 
     #[derive(Default)]
     struct Trace {
+        /// Tests that don't ask for it needn't keep it all in memory.
+        on: bool,
         steps: Vec<(u64, Step)>,
         fail_at: Option<usize>,
     }
@@ -79,7 +81,7 @@ pub mod trace {
 
     /// Starts anew. The step with the number `fail_at` will fail.
     pub fn start(fail_at: Option<usize>) {
-        TRACE.set(Trace { steps: Vec::new(), fail_at });
+        TRACE.set(Trace { on: true, steps: Vec::new(), fail_at });
     }
 
     /// What was done since the start, each step with the inode of its file.
@@ -90,6 +92,9 @@ pub mod trace {
     pub fn step(file: &File, step: Step) -> io::Result<()> {
         let inode = file.metadata()?.ino();
         TRACE.with_borrow_mut(|t| {
+            if !t.on {
+                return Ok(());
+            }
             t.steps.push((inode, step));
             if t.fail_at == Some(t.steps.len() - 1) {
                 return Err(io::Error::from_raw_os_error(28)); // no space left

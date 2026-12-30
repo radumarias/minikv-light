@@ -27,6 +27,9 @@
 //! way: it writes a new file with all that is left after it, and puts that in place
 //! of the old one, as `compact` does. If that can't be done, it goes the first way.
 //!
+//! The file of a node (`log.rs`) is made and written in the same way. It has other kinds
+//! of records and never gets small.
+//!
 //! The lock is on the folder, because `compact` puts a new file in place of the old
 //! one. The system lets go of it when the program ends, however it ends.
 
@@ -50,7 +53,9 @@ pub const MAX_SECONDS: u64 = 1_000_000_000;
 const TIMES: u64 = 3;
 const SPARE: u64 = if cfg!(test) { 300 } else { 1 << 20 };
 
-const NAME: &str = "minikv.data";
+pub const NAME: &str = "minikv.data";
+/// What the folder of a node has instead.
+pub const NODE_NAME: &str = "minikv.node";
 /// A new file that hasn't got its name yet. It may be left over after a stop.
 const UNFINISHED: &str = "minikv.data.unfinished";
 
@@ -63,9 +68,20 @@ const PUT: u8 = 1;
 const DEL: u8 = 2;
 const COMMIT: u8 = 3;
 const PUT_UNTIL: u8 = 4;
+
+/// The kinds of records in the file of a node, see `log.rs`.
+pub const NODE_PUT: u8 = 5;
+pub const NODE_DEL: u8 = 6;
+pub const NODE_START: u8 = 7;
+pub const NODE_STATE: u8 = 8;
+/// What stands in front of the value in the first three of them.
+pub const NODE_FRONT: usize = 24;
+/// The longest key of a `NODE_START` and the longest value of a `NODE_STATE`.
+const MAX_GROUP: usize = 8;
+const MAX_STATE: usize = 4096;
 /// Kind and lengths in front of a record, and the sum behind it.
-const FRONT: usize = 7;
-const SUM: usize = 8;
+pub const FRONT: usize = 7;
+pub const SUM: usize = 8;
 /// The time in front of the value in a `PUT_UNTIL`.
 const END: usize = 8;
 
@@ -75,10 +91,10 @@ const NEVER: u64 = u64::MAX;
 /// Trouble with the store, in words for the user.
 #[derive(Debug)]
 pub struct Trouble(pub String);
-type Result<T> = std::result::Result<T, Trouble>;
+pub type Result<T> = std::result::Result<T, Trouble>;
 
 /// Says what was being done when an error came up.
-trait Doing<T> {
+pub trait Doing<T> {
     fn doing(self, what: impl Display, path: &Path) -> Result<T>;
 }
 
@@ -134,31 +150,36 @@ impl Head {
 }
 
 #[derive(Clone, Copy)]
-struct Record<'a> {
-    kind: u8,
-    key: &'a [u8],
-    value: &'a [u8],
+pub struct Record<'a> {
+    pub kind: u8,
+    pub key: &'a [u8],
+    pub value: &'a [u8],
     /// `NEVER`, but for a `PUT_UNTIL`.
     end: u64,
 }
 
-impl Record<'_> {
+impl<'a> Record<'a> {
+    /// One for the file of a node.
+    pub fn of_node(kind: u8, key: &'a [u8], value: &'a [u8]) -> Self {
+        Record { kind, key, value, end: NEVER }
+    }
+
     fn is_put(&self) -> bool {
         matches!(self.kind, PUT | PUT_UNTIL)
     }
 
     /// How many bytes it takes in the log.
-    fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         let end = if self.kind == PUT_UNTIL { END } else { 0 };
         (FRONT + self.key.len() + end + self.value.len() + SUM) as u64
     }
 }
 
 /// Where a record is, and the sum of the log before it.
-#[derive(Clone, Copy, PartialEq)]
-struct Place {
-    at: u64,
-    before: u64,
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub at: u64,
+    pub before: u64,
 }
 
 fn encode(out: &mut Vec<u8>, sum: &mut u64, r: Record) {
@@ -175,19 +196,47 @@ fn encode(out: &mut Vec<u8>, sum: &mut u64, r: Record) {
     out.extend_from_slice(&sum.to_le_bytes());
 }
 
+/// Reads a file from some place on. It doesn't use the position that the file itself has,
+/// because several threads may read it.
+struct ReadAt<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read_at(buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ReadAt<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(_) => None, // never used
+        };
+        self.at = at.ok_or(ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
 /// Reads records one after the other and checks each.
-struct Walk<'a> {
-    from: BufReader<&'a File>,
+pub struct Walk<'a> {
+    from: BufReader<ReadAt<'a>>,
     path: &'a Path,
-    place: Place,
+    pub place: Place,
+    /// Is it the file of a node?
+    node: bool,
     buf: Vec<u8>,
 }
 
 impl<'a> Walk<'a> {
-    fn new(file: &'a File, path: &'a Path, place: Place, buffer: usize) -> Result<Self> {
-        let mut from = BufReader::with_capacity(buffer, file);
-        from.seek(SeekFrom::Start(place.at)).doing("read", path)?;
-        Ok(Walk { from, path, place, buf: Vec::new() })
+    pub fn new(file: &'a File, path: &'a Path, node: bool, place: Place, buffer: usize) -> Self {
+        let from = BufReader::with_capacity(buffer, ReadAt { file, at: place.at });
+        Walk { from, path, place, node, buf: Vec::new() }
     }
 
     /// Goes on to a record further on. The sum of the log before it is the end of the
@@ -203,7 +252,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The next record, which has to end at `end` or before.
-    fn next(&mut self, end: u64) -> Result<Record<'_>> {
+    pub fn next(&mut self, end: u64) -> Result<Record<'_>> {
         let at = self.place.at;
         let bad = || damaged(self.path, format!("the record at byte {at} isn't what was written"));
         if end - at < (FRONT + SUM) as u64 {
@@ -214,11 +263,16 @@ impl<'a> Walk<'a> {
         let kind = front[0];
         let key = u16::from_le_bytes([front[1], front[2]]) as usize;
         let value = u32::from_le_bytes(front[3..].try_into().unwrap()) as usize;
-        let sizes_fit = match kind {
-            PUT => (1..=MAX_KEY).contains(&key) && value <= MAX_VALUE,
-            PUT_UNTIL => (1..=MAX_KEY).contains(&key) && (END..=END + MAX_VALUE).contains(&value),
-            DEL => (1..=MAX_KEY).contains(&key) && value == 0,
-            COMMIT => key == 0 && value == SLOT,
+        let has_key = (1..=MAX_KEY).contains(&key);
+        let sizes_fit = match (kind, self.node) {
+            (PUT, false) => has_key && value <= MAX_VALUE,
+            (PUT_UNTIL, false) => has_key && (END..=END + MAX_VALUE).contains(&value),
+            (DEL, false) => has_key && value == 0,
+            (NODE_PUT, true) => has_key && (NODE_FRONT..=NODE_FRONT + MAX_VALUE).contains(&value),
+            (NODE_DEL, true) => has_key && value == NODE_FRONT,
+            (NODE_START, true) => key <= MAX_GROUP && value == NODE_FRONT,
+            (NODE_STATE, true) => key == 0 && value <= MAX_STATE,
+            (COMMIT, _) => key == 0 && value == SLOT,
             _ => false,
         };
         let body = key + value;
@@ -243,7 +297,7 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn damaged(path: &Path, what: impl Display) -> Trouble {
+pub fn damaged(path: &Path, what: impl Display) -> Trouble {
     Trouble(format!("{} is damaged: {what}", path.display()))
 }
 
@@ -286,12 +340,14 @@ impl Hasher for IsHash {
 
 impl Live {
     fn apply(&mut self, r: &Record, at: u64) {
+        if !(r.is_put() || r.kind == DEL) {
+            return;
+        }
         let [a, b] = &self.hashers;
         let key = (a.hash_one(r.key) as u128) << 64 | b.hash_one(r.key) as u128;
         let old = match r.kind {
             PUT | PUT_UNTIL => self.puts.insert(key, LastPut { at, size: r.size(), end: r.end }),
-            DEL => self.puts.remove(&key),
-            _ => return,
+            _ => self.puts.remove(&key),
         };
         if let Some(old) = old {
             self.all -= old.size;
@@ -320,8 +376,8 @@ impl Live {
 }
 
 /// A data file that was checked from its first to its last byte.
-struct Data {
-    file: File,
+pub struct Data {
+    pub file: File,
     head: Head,
     slots: [[u8; SLOT]; 2],
     /// Which slot `head` is from.
@@ -332,11 +388,51 @@ struct Data {
     live: Live,
 }
 
+/// Changes on their way to the end of the log.
+pub struct Batch {
+    bytes: Vec<u8>,
+    /// Where the next record will be.
+    pub place: Place,
+    count: u64,
+}
+
+impl Batch {
+    /// Adds a record and says where it will be.
+    pub fn add(&mut self, record: Record) -> Place {
+        let place = self.place;
+        encode(&mut self.bytes, &mut self.place.before, record);
+        self.place.at += record.size();
+        self.count += 1;
+        place
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl Data {
-    /// Opens and checks the file, and shows each record with its place.
+    /// Opens and checks the file of a store, and shows each record with its place.
     /// None if there is no such file.
     fn open(dir: &Path, write: bool, mut each: impl FnMut(Record, Place)) -> Result<Option<Data>> {
-        let path = &dir.join(NAME);
+        let show = |record: Record, place: Place| {
+            each(record, place);
+            Ok(())
+        };
+        Data::open_file(&dir.join(NAME), false, write, show)
+    }
+
+    /// The same, also for the file of a node. `each` may find fault with a record.
+    pub fn open_file(
+        path: &Path,
+        node: bool,
+        write: bool,
+        mut each: impl FnMut(Record, Place) -> Result<()>,
+    ) -> Result<Option<Data>> {
         let file = match OpenOptions::new().read(true).write(write).open(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.doing("open", path)?,
@@ -370,10 +466,10 @@ impl Data {
             each(record, place)
         };
         let start = Place { at: LOG, before: crc::START };
-        let mut walk = Walk::new(&file, path, start, 1 << 20)?;
+        let mut walk = Walk::new(&file, path, node, start, 1 << 20);
         while walk.place.at < head.end {
             let place = walk.place;
-            each(walk.next(head.end)?, place);
+            each(walk.next(head.end)?, place)?;
         }
         if walk.place != (Place { at: head.end, before: head.sum }) {
             return Err(damaged(path, "its parts don't fit together"));
@@ -399,7 +495,7 @@ impl Data {
             } else {
                 n += 1;
             }
-            each(record, place);
+            each(record, place)?;
         }
         let old = old.ok_or_else(bad_slot)?;
         let head = Head { n, end: walk.place.at, sum: walk.place.before };
@@ -417,7 +513,7 @@ impl Data {
             && read_slots(&self.file)? == (self.slots, true))
     }
 
-    fn is_at(&self, path: &Path) -> io::Result<bool> {
+    pub fn is_at(&self, path: &Path) -> io::Result<bool> {
         let (mine, there) = (self.file.metadata()?, fs::metadata(path)?);
         Ok((mine.dev(), mine.ino()) == (there.dev(), there.ino()))
     }
@@ -428,20 +524,38 @@ impl Data {
         disk::sync(&self.file)
     }
 
+    /// Makes safe what was found in the file, because whoever wrote it may have been
+    /// killed just before that.
+    pub fn make_safe(&mut self, path: &Path) -> Result<()> {
+        if self.cut {
+            self.write_slot(self.newer).doing("write", path)?;
+            self.cut = false;
+        }
+        disk::sync(&self.file).doing("write", path)
+    }
+
+    pub fn batch(&self) -> Batch {
+        Batch { bytes: Vec::new(), place: Place { at: self.head.end, before: self.head.sum }, count: 0 }
+    }
+
     fn append<'a>(&mut self, records: impl Iterator<Item = Record<'a>>, path: &Path) -> Result<()> {
+        let mut batch = self.batch();
+        for record in records {
+            batch.add(record);
+        }
+        self.write(batch, path)
+    }
+
+    /// Writes all of the batch or nothing, and comes back when it is safe.
+    pub fn write(&mut self, batch: Batch, path: &Path) -> Result<()> {
         if self.cut {
             self.write_slot(self.newer).doing("write", path)?;
             self.cut = false;
         }
         let older = 1 - self.newer;
         let end = self.head.end;
-        let mut sum = self.head.sum;
-        let mut n = self.head.n;
-        let mut bytes = Vec::new();
-        for record in records {
-            n += 1;
-            encode(&mut bytes, &mut sum, record);
-        }
+        let n = self.head.n + batch.count;
+        let Batch { mut bytes, place: Place { before: mut sum, .. }, .. } = batch;
         encode(&mut bytes, &mut sum, Record { kind: COMMIT, key: &[], value: &self.slots[older], end: NEVER });
 
         let first_step = || {
@@ -472,7 +586,7 @@ fn read_slots(file: &File) -> io::Result<([[u8; SLOT]; 2], bool)> {
 }
 
 /// The folder, locked until this is dropped. None if there is no such folder.
-fn lock(dir: &Path, alone: bool) -> Result<Option<File>> {
+pub fn lock(dir: &Path, alone: bool) -> Result<Option<File>> {
     let folder = match File::open(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         other => other.doing("open", dir)?,
@@ -542,7 +656,7 @@ impl Scan {
         let Some(data) = &self.data else { return Ok(()) };
         for &(place, _) in self.places.values() {
             // Checked once more, because it is read once more.
-            let mut walk = Walk::new(&data.file, &self.path, place, BLOCK)?;
+            let mut walk = Walk::new(&data.file, &self.path, false, place, BLOCK);
             let record = walk.next(data.head.end)?;
             each(record.key, record.value)?;
         }
@@ -562,7 +676,7 @@ fn copy<'a>(
     let end = data.head.end;
     let places = data.live.places(now);
     let (old, new) = places.split_at(places.partition_point(|at| *at < end));
-    let mut walk = Walk::new(&data.file, path, Place { at: LOG, before: crc::START }, 1 << 20)?;
+    let mut walk = Walk::new(&data.file, path, false, Place { at: LOG, before: crc::START }, 1 << 20);
     for &at in old {
         walk.skip_to(at)?;
         write(walk.next(end)?)?;
@@ -575,6 +689,26 @@ fn copy<'a>(
         at += record.size();
     }
     Ok(())
+}
+
+/// Is this the folder of a node?
+pub fn is_node(dir: &Path) -> Result<bool> {
+    there(&dir.join(NODE_NAME))
+}
+
+/// Is there something with this name? A link counts too, wherever it leads.
+pub fn there(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        other => other.doing("look at", path).map(|_| true),
+    }
+}
+
+/// Makes the file of a new node with this record in it. The folder is locked.
+pub fn make_node_file(dir: &Path, folder: &File, state: Record) -> Result<()> {
+    let w = Writer { dir: dir.into(), path: dir.join(NODE_NAME), data: None, try_again_at: 0 };
+    sync_folders_above(dir)?;
+    w.replace(folder, 1, None, false, |write| write(state))
 }
 
 /// Changes a store. It holds the lock only while it works, not between two calls.
@@ -649,7 +783,11 @@ impl Writer {
     }
 
     fn lock(&self) -> Result<File> {
-        lock(&self.dir, true)?.ok_or_else(|| self.gone())
+        let folder = lock(&self.dir, true)?.ok_or_else(|| self.gone())?;
+        if is_node(&self.dir)? {
+            return Err(Trouble(format!("{} belongs to a node, so only the node writes there", self.dir.display())));
+        }
+        Ok(folder)
     }
 
     fn gone(&self) -> Trouble {

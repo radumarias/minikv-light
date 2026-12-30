@@ -3,9 +3,15 @@
 mod clock;
 mod crc;
 mod disk;
+mod log;
+mod net;
+mod node;
+mod raft;
 mod rights;
 mod store;
+mod wire;
 
+use log::{Stopped, MAX_NODES};
 use std::ffi::OsString;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +19,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
-const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch";
+const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch\n\
+                     or: minikv <dir> node ID ADDR,ADDR,...";
 
 /// The longest line for `load` that can be right, without its line break.
 const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + " ttl 1000000000".len();
@@ -63,7 +70,8 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
         [b"del", key] => write(dir, checked(Change::Del(key))?)?,
         [b"get", key] => {
             check_key(key).map_err(Stop::Wrong)?;
-            let Some(mut value) = store::get(dir, key)? else { return Ok(1) };
+            let value = if store::is_node(dir)? { Stopped::open(dir)?.get(key)? } else { store::get(dir, key)? };
+            let Some(mut value) = value else { return Ok(1) };
             value.push(b'\n');
             io::stdout().write_all(&value).and_then(|()| io::stdout().flush()).map_err(output)?;
         }
@@ -74,6 +82,10 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
         }
         [b"load"] => load(dir)?,
         [b"batch"] => batch(dir)?,
+        [b"node", id, list] => {
+            let (id, list) = check_nodes(id, list).map_err(Stop::Wrong)?;
+            node::run(dir, id, list)?
+        }
         _ => return Err(Stop::Wrong(USAGE.into())),
     }
     Ok(0)
@@ -92,6 +104,28 @@ fn check_seconds(digits: &[u8]) -> Result<u64, String> {
     number
         .filter(|n| (1..=MAX_SECONDS).contains(n))
         .ok_or_else(|| format!("the seconds behind ttl have to be a whole number from 1 to {MAX_SECONDS}"))
+}
+
+/// The place of a node, and the list of all addresses.
+fn check_nodes<'a>(id: &[u8], list: &'a [u8]) -> Result<(usize, &'a str), String> {
+    let list = std::str::from_utf8(list).map_err(|_| "the addresses aren't text")?;
+    let nodes: Vec<&str> = list.split(',').collect();
+    for (i, node) in nodes.iter().enumerate() {
+        let (host, port) = node.rsplit_once(':').unwrap_or_default();
+        let port_is_right = is_digits(port.as_bytes()) && port.parse::<u16>().is_ok_and(|p| p > 0);
+        if host.is_empty() || host.len() > 255 || host.contains(|c: char| c.is_whitespace()) || !port_is_right {
+            return Err(format!("the address `{node}` isn't host:port"));
+        }
+        if nodes[..i].contains(node) {
+            return Err(format!("the address {node} is there twice"));
+        }
+    }
+    if nodes.len() > MAX_NODES {
+        return Err(format!("there are {} addresses, but at most {MAX_NODES} nodes are possible", nodes.len()));
+    }
+    let id = std::str::from_utf8(id).ok().filter(|id| is_digits(id.as_bytes())).and_then(|id| id.parse().ok());
+    let id = id.filter(|id| *id < nodes.len());
+    Ok((id.ok_or_else(|| format!("the ID has to be a number from 0 to {}", nodes.len() - 1))?, list))
 }
 
 fn is_digits(text: &[u8]) -> bool {
@@ -135,9 +169,15 @@ fn say_ok(numbers: std::ops::RangeInclusive<u64>) -> Result<(), Stop> {
 }
 
 fn scan(dir: &Path) -> Result<(), Stop> {
-    let scan = store::scan(dir)?;
     let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
-    scan.each(|key, value| [key, b"\t", value, b"\n"].iter().try_for_each(|part| out.write_all(part)).map_err(output))?;
+    let line = |key: &[u8], value: &[u8]| {
+        [key, b"\t", value, b"\n"].iter().try_for_each(|part| out.write_all(part)).map_err(output)
+    };
+    if store::is_node(dir)? {
+        Stopped::open(dir)?.each(line)?;
+    } else {
+        store::scan(dir)?.each(line)?;
+    }
     out.flush().map_err(output)
 }
 
