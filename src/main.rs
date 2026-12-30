@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
 const USAGE: &str = "\
-usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch | repair | backup FOLDER
+usage: minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | count [PREFIX] | compact | load | batch | repair | backup FOLDER
 or: minikv <dir> node ID ADDR,ADDR,...";
 
 /// The longest line for `load` that can be right, without its line break.
@@ -87,6 +87,8 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
             io::stdout().write_all(&value).and_then(|()| io::stdout().flush()).map_err(output)?;
         }
         [b"scan"] => scan(dir)?,
+        [b"count"] => count(dir, b"")?,
+        [b"count", prefix] => count(dir, prefix)?,
         [b"compact"] => {
             let n = Writer::open(dir)?.compact()?;
             say_ok(n..=n)?;
@@ -210,6 +212,17 @@ fn scan(dir: &Path) -> Result<(), Stop> {
         store::scan(dir)?.each(line)?;
     }
     out.flush().map_err(output)
+}
+
+fn count(dir: &Path, prefix: &[u8]) -> Result<(), Stop> {
+    let starts = |key: &&[u8]| key.starts_with(prefix);
+    let n = if store::is_node(dir)? {
+        Stopped::open(dir)?.keys().filter(starts).count()
+    } else {
+        store::scan(dir)?.keys().filter(starts).count()
+    };
+    let mut out = io::stdout();
+    writeln!(out, "{n}").and_then(|()| out.flush()).map_err(output)
 }
 
 enum Line<'a> {

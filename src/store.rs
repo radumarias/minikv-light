@@ -703,6 +703,10 @@ pub fn scan(dir: &Path) -> Result<Scan> {
 }
 
 impl Scan {
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.places.keys().map(Vec::as_slice)
+    }
+
     /// Calls `each` with every key and value, sorted by key, until it returns an error.
     pub fn each<E: From<Trouble>>(
         &self,

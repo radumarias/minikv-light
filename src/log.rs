@@ -436,6 +436,10 @@ impl Stopped {
         self.keys.get(key).map(|kept| self.values.at(kept.found, |_, value| value.to_vec())).transpose()
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.keys().map(Vec::as_slice)
+    }
+
     /// Calls `each` with every key and value, sorted by key, until it returns an error.
     pub fn each<E: From<Trouble>>(
         &self,
