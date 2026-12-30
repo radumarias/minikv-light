@@ -682,3 +682,37 @@ fn writes_that_cant_tidy() {
     says(&run(&dir, &["get", "a"]), 0, value + "\n");
     says(&run(&dir, &["get", "b"]), 0, "1\n");
 }
+
+/// How long tidying takes hangs on the number of keys. It may only be a few times as long as
+/// reading the file once, as every command does.
+#[test]
+fn tidying_many_keys_is_quick() {
+    use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+    let (_top, dir) = store();
+    run(&dir, &["compact"]);
+    let mut keys: Vec<u32> = (0..200_000).collect();
+    let mut rng = StdRng::seed_from_u64(1);
+    fs::write(dir.join("minikv.data.unfinished"), "in the way of tidying").unwrap();
+    for _ in 0..4 {
+        keys.shuffle(&mut rng);
+        let lines: String = keys.iter().map(|k| format!("put key{k:07} {}\n", "v".repeat(60))).collect();
+        assert!(batch(&dir, lines.as_bytes()).status.success());
+    }
+    fs::remove_file(dir.join("minikv.data.unfinished")).unwrap();
+    let big = fs::read(dir.join(DATA)).unwrap();
+    let time = |args: &[&str]| {
+        let start = Instant::now();
+        assert!(run(&dir, args).status.success());
+        start.elapsed()
+    };
+    // Here it is about 2 times. With a sorted map of all keys it was 5 to 8.
+    let times = (0..5).map(|_| {
+        fs::write(dir.join(DATA), &big).unwrap();
+        let read = time(&["get", "key0000001"]);
+        let tidy = time(&["put", "a", "1"]);
+        assert!(size(&dir) < big.len() as u64 / 3);
+        tidy.as_secs_f64() / read.as_secs_f64()
+    });
+    let best = times.fold(f64::MAX, f64::min);
+    assert!(best < 4.5, "{best} times as long");
+}

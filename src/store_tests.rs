@@ -495,9 +495,9 @@ fn the_file_stays_small() {
 fn big_store() -> (TempDir, State) {
     let dir = temp();
     let mut w = Writer::open(dir.path()).unwrap();
-    w.try_again_at = u64::MAX;
     for i in 0..20 {
         w.change([Change::Put(b"a", &[i; 100]), Change::PutFor(b"b", &[i; 100], 9999)]).unwrap();
+        w.try_again_at = u64::MAX;
     }
     w.change([Change::Put(b"c", b"3")]).unwrap();
     assert!(len(dir.path()) > LOG + 4000);
@@ -547,9 +547,29 @@ fn damage_found_while_tidying_is_told() {
     let mut w = Writer::open(dir.path()).unwrap();
     let path = dir.path().join(NAME);
     let mut bytes = fs::read(&path).unwrap();
-    bytes[LOG as usize + 50] ^= 1;
+    let c = bytes.windows(2).position(|b| b == b"c3").unwrap();
+    bytes[c + 1] ^= 1;
     fs::write(&path, &bytes).unwrap(); // the same file, and its first part is as it was
     assert!(w.change([Change::Put(b"a", b"1")]).is_err());
     assert!(fs::read(&path).unwrap() == bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn rights_for_single_people_stay() {
+    for compact in [false, true] {
+        let (dir, _) = big_store();
+        let open = || File::open(dir.path().join(NAME)).unwrap();
+        rights::let_user_2_in(&open());
+        let (acl, mode) = (rights::acl(&open()), open().metadata().unwrap().mode());
+        assert!(acl.is_some());
+        let mut w = Writer::open(dir.path()).unwrap();
+        if compact {
+            w.compact().unwrap();
+        } else {
+            w.change([Change::Put(b"a", b"1")]).unwrap();
+        }
+        assert!(len(dir.path()) < LOG + 400);
+        assert_eq!((rights::acl(&open()), open().metadata().unwrap().mode()), (acl, mode));
+    }
 }

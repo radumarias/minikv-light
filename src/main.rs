@@ -3,6 +3,7 @@
 mod clock;
 mod crc;
 mod disk;
+mod rights;
 mod store;
 
 use std::ffi::OsString;

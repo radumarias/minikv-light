@@ -33,10 +33,11 @@
 use crate::clock;
 use crate::crc;
 use crate::disk;
+use crate::rights;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{fchown, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -189,10 +190,15 @@ impl<'a> Walk<'a> {
         Ok(Walk { from, path, place, buf: Vec::new() })
     }
 
-    /// Goes on to a place further on.
-    fn skip_to(&mut self, place: Place) -> Result<()> {
-        self.from.seek_relative((place.at - self.place.at) as i64).doing("read", self.path)?;
-        self.place = place;
+    /// Goes on to a record further on. The sum of the log before it is the end of the
+    /// record before it. If that has changed since it was checked, `next` finds it out.
+    fn skip_to(&mut self, at: u64) -> Result<()> {
+        if at > self.place.at {
+            self.from.seek_relative((at - self.place.at) as i64 - SUM as i64).doing("read", self.path)?;
+            let mut before = [0; SUM];
+            self.from.read_exact(&mut before).doing("read", self.path)?;
+            self.place = Place { at, before: u64::from_le_bytes(before) };
+        }
         Ok(())
     }
 
@@ -241,29 +247,56 @@ fn damaged(path: &Path, what: impl Display) -> Trouble {
     Trouble(format!("{} is damaged: {what}", path.display()))
 }
 
-/// How many bytes of the log are still of use. Of each key it knows only a hash, to be
-/// quick and small: two keys with the same one would make the sum a little too small.
+/// Which records of the log are still of use. Of each key it knows only a hash, to be
+/// quick and small. The hash has 128 bits and starts anew with random numbers each time,
+/// so that even among a billion keys no two will ever have the same one.
 #[derive(Default)]
 struct Live {
-    /// The size and the end of the last `put`.
-    keys: HashMap<u64, (u64, u64)>,
-    /// All sizes, and those of the keys that end at a certain time.
+    hashers: [RandomState; 2],
+    /// The last `put` of each key.
+    puts: HashMap<u128, LastPut, BuildHasherDefault<IsHash>>,
+    /// The size of them all, and of those that end at a certain time.
     all: u64,
     ending: BTreeMap<u64, u64>,
 }
 
+struct LastPut {
+    at: u64,
+    size: u64,
+    end: u64,
+}
+
+/// For keys that are a hash already.
+#[derive(Default)]
+struct IsHash(u64);
+
+impl Hasher for IsHash {
+    fn write_u128(&mut self, hash: u128) {
+        self.0 = hash as u64;
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only used with u128");
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 impl Live {
-    fn apply(&mut self, r: &Record) {
-        let key = self.keys.hasher().hash_one(r.key);
+    fn apply(&mut self, r: &Record, at: u64) {
+        let [a, b] = &self.hashers;
+        let key = (a.hash_one(r.key) as u128) << 64 | b.hash_one(r.key) as u128;
         let old = match r.kind {
-            PUT | PUT_UNTIL => self.keys.insert(key, (r.size(), r.end)),
-            DEL => self.keys.remove(&key),
+            PUT | PUT_UNTIL => self.puts.insert(key, LastPut { at, size: r.size(), end: r.end }),
+            DEL => self.puts.remove(&key),
             _ => return,
         };
-        if let Some((size, end)) = old {
-            self.all -= size;
-            if end != NEVER {
-                *self.ending.get_mut(&end).unwrap() -= size;
+        if let Some(old) = old {
+            self.all -= old.size;
+            if old.end != NEVER {
+                *self.ending.get_mut(&old.end).unwrap() -= old.size;
             }
         }
         if r.is_put() {
@@ -272,6 +305,13 @@ impl Live {
                 *self.ending.entry(r.end).or_default() += r.size();
             }
         }
+    }
+
+    /// Where the records are that haven't ended, in their order.
+    fn places(&self, now: u64) -> Vec<u64> {
+        let mut places: Vec<u64> = self.puts.values().filter(|p| p.end > now).map(|p| p.at).collect();
+        places.sort_unstable();
+        places
     }
 
     fn bytes(&self, now: u64) -> u64 {
@@ -323,9 +363,9 @@ impl Data {
         }
 
         let mut live = Live::default();
-        let mut each = |record: Record, place| {
+        let mut each = |record: Record, place: Place| {
             if write {
-                live.apply(&record);
+                live.apply(&record, place.at);
             }
             each(record, place)
         };
@@ -472,13 +512,16 @@ pub fn get(dir: &Path, key: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(found.filter(|(_, end)| *end > now).map(|(value, _)| value))
 }
 
-/// Where the value of each key is, and when the key ends.
-type Index = BTreeMap<Vec<u8>, (Place, u64)>;
+/// All keys and values at one moment.
+pub struct Scan {
+    data: Option<Data>,
+    path: PathBuf,
+    places: BTreeMap<Vec<u8>, (Place, u64)>,
+}
 
-/// Goes through the whole log. What has ended by now is left out.
-fn index(open: impl FnOnce(&mut dyn FnMut(Record, Place)) -> Result<Option<Data>>) -> Result<(Option<Data>, Index)> {
-    let mut places = Index::new();
-    let data = open(&mut |r, place| {
+pub fn scan(dir: &Path) -> Result<Scan> {
+    let mut places = BTreeMap::new();
+    let data = read(dir, |r, place| {
         if r.is_put() {
             places.insert(r.key.to_vec(), (place, r.end));
         } else if r.kind == DEL {
@@ -487,18 +530,6 @@ fn index(open: impl FnOnce(&mut dyn FnMut(Record, Place)) -> Result<Option<Data>
     })?;
     let now = clock::now();
     places.retain(|_, (_, end)| *end > now);
-    Ok((data, places))
-}
-
-/// All keys and values at one moment.
-pub struct Scan {
-    data: Option<Data>,
-    path: PathBuf,
-    places: Index,
-}
-
-pub fn scan(dir: &Path) -> Result<Scan> {
-    let (data, places) = index(|each| read(dir, each))?;
     Ok(Scan { data, path: dir.join(NAME), places })
 }
 
@@ -519,24 +550,31 @@ impl Scan {
     }
 }
 
-/// Writes what is in the store after some changes, in the order in which it is there.
+/// Writes what is in the store after some changes, in the order in which it was written.
+/// `data.live` knows the changes already, as if they stood at the end of the log.
 fn copy<'a>(
     data: &Data,
     path: &Path,
-    places: &Index,
     changes: impl Iterator<Item = Record<'a>>,
+    now: u64,
     write: &mut dyn FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    let new: BTreeMap<&[u8], Record> = changes.map(|r| (r.key, r)).collect();
-    let stays = places.iter().filter(|(key, _)| !new.contains_key(key.as_slice()));
-    let mut stays: Vec<Place> = stays.map(|(_, (place, _))| *place).collect();
-    stays.sort_unstable_by_key(|place| place.at);
+    let end = data.head.end;
+    let places = data.live.places(now);
+    let (old, new) = places.split_at(places.partition_point(|at| *at < end));
     let mut walk = Walk::new(&data.file, path, Place { at: LOG, before: crc::START }, 1 << 20)?;
-    for place in stays {
-        walk.skip_to(place)?;
-        write(walk.next(data.head.end)?)?;
+    for &at in old {
+        walk.skip_to(at)?;
+        write(walk.next(end)?)?;
     }
-    new.into_values().filter(Record::is_put).try_for_each(write)
+    let (mut new, mut at) = (new.iter().peekable(), end);
+    for record in changes {
+        if new.next_if_eq(&&at).is_some() {
+            write(record)?;
+        }
+        at += record.size();
+    }
+    Ok(())
 }
 
 /// Changes a store. It holds the lock only while it works, not between two calls.
@@ -559,7 +597,7 @@ impl Writer {
             w.settle(&folder)?;
         } else {
             sync_folders_above(dir)?;
-            w.data = Some(w.replace(&folder, 0, None, false, |_| Ok(()))?);
+            w.replace(&folder, 0, None, false, |_| Ok(()))?;
         }
         Ok(w)
     }
@@ -572,17 +610,18 @@ impl Writer {
         let records = changes.into_iter().map(|c| c.record(now));
         let (mut count, mut end) = (0, data.head.end);
         for record in records.clone() {
+            data.live.apply(&record, end);
             count += 1;
             end += record.size();
-            data.live.apply(&record);
         }
         let too_big = LOG + TIMES * data.live.bytes(now) + SPARE;
         if count == 0 {
             // The last write may be from another one that was killed before it was safe.
             disk::sync(&data.file).doing("write", &self.path)?;
         } else if end > too_big.max(self.try_again_at) {
-            match self.tidy(&folder, &data, count, records.clone()) {
-                Ok(new) => (data, self.try_again_at) = (new, 0),
+            let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, records.clone(), now, write);
+            match self.replace(&folder, data.head.n + count, Some(&data.file), true, fill) {
+                Ok(()) => return Ok(data.head.n + count),
                 Err(_) if data.is_at(&self.path).unwrap_or(false) => {
                     self.try_again_at = end + end / 4;
                     // It may have failed because the old file can't be read any more.
@@ -597,29 +636,15 @@ impl Writer {
         Ok(self.data.insert(data).head.n)
     }
 
-    /// Carries out the changes in a new and small file.
-    fn tidy<'a>(
-        &self,
-        folder: &File,
-        data: &Data,
-        count: u64,
-        records: impl Iterator<Item = Record<'a>>,
-    ) -> Result<Data> {
-        self.replace(folder, data.head.n + count, Some(&data.file), true, |write| {
-            let (data, places) = index(|each| Data::open(&self.dir, false, each))?;
-            copy(&data.ok_or_else(|| self.gone())?, &self.path, &places, records, write)
-        })
-    }
-
     pub fn compact(&mut self) -> Result<u64> {
         let folder = self.lock()?;
-        let (data, places) = index(|each| Data::open(&self.dir, false, each))?;
-        let data = data.ok_or_else(|| self.gone())?;
+        let data = Data::open(&self.dir, true, |_, _| {})?.ok_or_else(|| self.gone())?;
         self.settle(&folder)?;
         let n = data.head.n;
-        let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, &places, std::iter::empty(), write);
-        self.data = Some(self.replace(&folder, n, Some(&data.file), false, fill)?);
-        self.try_again_at = 0;
+        let none = std::iter::empty();
+        let fill = |write: &mut dyn FnMut(Record) -> _| copy(&data, &self.path, none, clock::now(), write);
+        self.data = None;
+        self.replace(&folder, n, Some(&data.file), false, fill)?;
         Ok(n)
     }
 
@@ -631,7 +656,7 @@ impl Writer {
         Trouble(format!("{} is gone", self.path.display()))
     }
 
-    /// The data file, checked again if somebody else wrote since the last time.
+    /// The data file, checked again if it is a new one or somebody else wrote since the last time.
     /// It has to be put back after it was changed without an error.
     fn take_current(&mut self, folder: &File) -> Result<Data> {
         if let Some(data) = self.data.take() {
@@ -646,7 +671,7 @@ impl Writer {
         }
         let data = Data::open(&self.dir, true, |_, _| {})?.ok_or_else(|| self.gone())?;
         self.settle(folder)?;
-        self.try_again_at = 0; // the other one may have made it small
+        self.try_again_at = 0; // it may have been made small since
         Ok(data)
     }
 
@@ -675,62 +700,61 @@ impl Writer {
 
     /// Writes a new data file and puts it in place of the old one in one step. If
     /// `unnoticed`, only if the new one belongs to the same people and is in the same place.
-    fn replace(&self, folder: &File, n: u64, old: Option<&File>, unnoticed: bool, fill: impl Fill) -> Result<Data> {
+    fn replace(&self, folder: &File, n: u64, old: Option<&File>, unnoticed: bool, fill: impl Fill) -> Result<()> {
         if unnoticed && !fs::symlink_metadata(&self.path).doing("read", &self.path)?.is_file() {
             return Err(Trouble(format!("{} is a link", self.path.display())));
         }
         self.remove_unfinished();
         let path = self.dir.join(UNFINISHED);
         let file = disk::create(&path).doing("make", &path)?;
-        let written = self.write_new(file, &path, n, old, unnoticed, fill).and_then(|data| {
-            disk::rename(&data.file, &path, &self.path).doing("write", &self.path)?;
-            Ok(data)
-        });
+        let written = self
+            .write_new(&file, &path, n, old, unnoticed, fill)
+            .and_then(|()| disk::rename(&file, &path, &self.path).doing("write", &self.path));
         if written.is_err() {
             let _ = fs::remove_file(&path);
         }
-        let data = written?;
-        disk::sync_dir(folder).doing("write to", &self.dir)?;
-        Ok(data)
+        written?;
+        disk::sync_dir(folder).doing("write to", &self.dir)
     }
 
     fn write_new(
         &self,
-        file: File,
+        file: &File,
         path: &Path,
         n: u64,
         old: Option<&File>,
         unnoticed: bool,
         fill: impl Fill,
-    ) -> Result<Data> {
+    ) -> Result<()> {
         if let Some(old) = old {
-            let old = old.metadata().doing("read", &self.path)?;
-            let owner = fchown(&file, Some(old.uid()), Some(old.gid())); // only root always may
+            let meta = old.metadata().doing("read", &self.path)?;
+            // Only root always may do both of these.
+            let owner = fchown(file, Some(meta.uid()), Some(meta.gid()));
+            let rights = rights::copy(old, file);
             if unnoticed {
-                owner.doing("give the old owner to", path)?;
+                owner.and(rights).doing("give the old owner and rights to", path)?;
             }
-            file.set_permissions(old.permissions()).doing("write", path)?;
+            file.set_permissions(meta.permissions()).doing("write", path)?;
         }
-        let mut live = Live::default();
         let mut sum = crc::START;
         let mut at = 0;
         let mut bytes = vec![0; LOG as usize];
         fill(&mut |record| {
-            live.apply(&record);
             encode(&mut bytes, &mut sum, record);
             if bytes.len() >= 1 << 20 {
-                disk::write_at(&file, &bytes, at).doing("write", path)?;
+                disk::write_at(file, &bytes, at).doing("write", path)?;
                 at += bytes.len() as u64;
                 bytes.clear();
             }
             Ok(())
         })?;
-        disk::write_at(&file, &bytes, at).doing("write", path)?;
+        disk::write_at(file, &bytes, at).doing("write", path)?;
         let head = Head { n, end: at + bytes.len() as u64, sum };
-        let mut data = Data { file, head, slots: [head.bytes(); 2], newer: 0, cut: false, live };
-        data.write_slot(0).doing("write", path)?;
-        data.write_slot(1).doing("write", path)?;
-        Ok(data)
+        for slot in 0..2 {
+            disk::write_at(file, &head.bytes(), slot * BLOCK as u64).doing("write", path)?;
+            disk::sync(file).doing("write", path)?;
+        }
+        Ok(())
     }
 }
 
