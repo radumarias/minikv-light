@@ -141,7 +141,8 @@ fn like_a_list() {
         log.flush(true).unwrap();
         let mut keys = held(&now[..commit as usize]);
         let known = &log.known;
-        assert!(known.keys.keys().eq(keys.keys()));
+        let there = known.keys.iter().filter(|(_, kept)| kept.end > known.commit_time).map(|(key, _)| key);
+        assert!(there.eq(keys.keys()));
         let ending = known.keys.iter().filter(|(_, kept)| kept.end != NEVER).map(|(key, kept)| (kept.end, key.clone()));
         assert_eq!(known.ending, ending.collect());
         // For the clock of the computer all these ends are long past.

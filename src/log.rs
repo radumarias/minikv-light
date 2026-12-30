@@ -13,7 +13,7 @@
 //!
 //! The log has a time of its own: the latest one that is in any entry so far. A key has ended when the
 //! log has reached its end, and not before that, whatever any clock says. So it ends at the same place
-//! among the writes for all nodes and for ever. Then it is dropped from memory. `raft.rs` says how the
+//! among the writes for all nodes and for ever. A bit later it is dropped from memory. `raft.rs` says how the
 //! time gets into the log.
 
 use crate::clock;
@@ -42,6 +42,10 @@ pub const VOTE_LOST: u8 = 254;
 
 /// There is a place in memory for one entry of so many.
 const MARK_EVERY: u64 = 64;
+
+/// So many keys that have ended are dropped with each entry. Millions may end at once, and dropping them
+/// all together would hold up the group.
+const DROP: usize = 4;
 
 /// What a node must not forget, beside the entries.
 #[derive(Clone, PartialEq, Debug)]
@@ -210,7 +214,7 @@ pub type Found = (u64, Place);
 /// The part that is known from reading the file from its start to its end.
 struct Known {
     state: State,
-    /// The confirmed keys that haven't ended.
+    /// The confirmed keys, also some that have ended a short while ago.
     keys: BTreeMap<Vec<u8>, Kept>,
     /// Those of them that will end, sorted by that.
     ending: BTreeSet<(u64, Vec<u8>)>,
@@ -298,13 +302,19 @@ impl Known {
         } else if entry.kind == NODE_START && self.state.commit == 1 && entry.key.len() == 8 {
             self.group = word_at(&entry.key, 0);
         }
-        if entry.time > self.commit_time {
-            self.commit_time = entry.time;
-            while self.ending.first().is_some_and(|(end, _)| *end <= entry.time) {
-                let (_, key) = self.ending.pop_first().expect("it was there");
-                self.keys.remove(&key);
+        self.commit_time = entry.time;
+        for _ in 0..DROP {
+            if self.ending.first().is_none_or(|(end, _)| *end > self.commit_time) {
+                break;
             }
+            let (_, key) = self.ending.pop_first().expect("it was there");
+            self.keys.remove(&key);
         }
+    }
+
+    /// What a key holds after the last confirmed entry.
+    fn get(&self, key: &[u8]) -> Option<Kept> {
+        self.keys.get(key).copied().filter(|kept| kept.end > self.commit_time)
     }
 
     /// What a key holds after the last entry, whether that is confirmed or not. None if it has ended.
@@ -413,7 +423,7 @@ impl Stopped {
         }
         let (data, mut known) = read_file(&path, false)?.ok_or_else(|| gone(&path))?;
         // Some keys may have ended since the last entry.
-        let now = clock::now();
+        let now = clock::now().max(known.commit_time);
         known.keys.retain(|_, kept| kept.end > now);
         // What is confirmed is never written over, so the lock isn't needed any more.
         Ok(Stopped { keys: known.keys, values: Values { file: Arc::new(data.file), path: Arc::new(path) } })
@@ -533,7 +543,7 @@ impl Log {
 
     /// Where the value is that a key has after the last confirmed entry.
     pub fn get(&self, key: &[u8]) -> Option<Found> {
-        self.known.keys.get(key).map(|kept| kept.found)
+        self.known.get(key).map(|kept| kept.found)
     }
 
     /// The time of the log after its last entry.
