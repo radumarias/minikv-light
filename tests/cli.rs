@@ -82,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 38] = [
+    let wrong: [&[&str]; 39] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -117,6 +117,7 @@ fn typed_wrong() {
         &["compact", "a"],
         &["batch", "a"],
         &["repair", "a"],
+        &["count", "a", "b"],
         &["backup"],
         &["backup", ""],
         &["backup", "a", "b"],
@@ -137,6 +138,7 @@ fn no_store_yet() {
     says(&run(&dir, &["scan"]), 0, "");
     says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
     says(&run(&dir, &["repair"]), 3, "");
+    says(&run(&dir, &["count"]), 0, "0\n");
     assert!(!dir.exists());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("notes.txt"), "mine").unwrap();
@@ -144,6 +146,7 @@ fn no_store_yet() {
     says(&run(&dir, &["scan"]), 0, "");
     says(&run(&dir, &["swap", "a", "", "1"]), 1, "no\n");
     says(&run(&dir, &["repair"]), 3, "");
+    says(&run(&dir, &["count", "a"]), 0, "0\n");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
     says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
@@ -161,9 +164,17 @@ fn the_folder_is_a_file() {
     let (_top, path) = store();
     fs::write(&path, "mine").unwrap();
     let swap = &["swap", "a", "1", "2"];
-    for args in
-        [&["put", "a", "1"][..], swap, &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"], &["repair"]]
-    {
+    for args in [
+        &["put", "a", "1"][..],
+        swap,
+        &["get", "a"],
+        &["scan"],
+        &["count"],
+        &["compact"],
+        &["load"],
+        &["batch"],
+        &["repair"],
+    ] {
         says(&run(&path, args), 3, "");
     }
     assert_eq!(fs::read(&path).unwrap(), b"mine");
@@ -181,7 +192,9 @@ fn a_damaged_file_stops_every_command() {
     for bad in [&changed[..], &good[..good.len() - 1], &[], b"something else"] {
         fs::write(dir.join(DATA), bad).unwrap();
         let swaps = [&["swap", "a", "1", "2"][..], &["swap", "a", "x", "2"]];
-        for args in [&["put", "a", "1"][..], &["del", "a"], &["get", "a"], &["scan"], &["compact"]].iter().chain(&swaps)
+        for args in [&["put", "a", "1"][..], &["del", "a"], &["get", "a"], &["scan"], &["count", "x"], &["compact"]]
+            .iter()
+            .chain(&swaps)
         {
             let out = run(&dir, args);
             says(&out, 3, "");
@@ -503,6 +516,7 @@ fn output_that_fails() {
     assert_eq!(code(&["put", "a", "1"]), Some(3));
     assert_eq!(code(&["get", "a"]), Some(3));
     assert_eq!(code(&["scan"]), Some(3));
+    assert_eq!(code(&["count"]), Some(3));
     assert_eq!(code(&["swap", "a", "2", "3"]), Some(3));
     // Nobody may take a `no` for an `ok`, also if the output is closed.
     let mut child =
@@ -1013,4 +1027,25 @@ fn backups_while_others_write() {
         assert!(round > 3 && whole >= 20 && none > 5, "{round} {whole} {none}");
         says(&run(&dir, &["del", "x"]), 0, format!("ok {}\n", 2000 * round + 1));
     });
+}
+
+#[test]
+fn count_keys() {
+    let (_top, dir) = store();
+    says(&load(&dir, b"put milk 1\nput milkshake 2\nput eggs 3"), 0, oks(1..=3));
+    says(&run(&dir, &["count"]), 0, "3\n");
+    says(&run(&dir, &["count", "milk"]), 0, "2\n");
+    says(&load(&dir, b"put milk 4\nput x milk\ndel x\nput mil 5 ttl 1"), 0, oks(4..=7));
+    says(&run(&dir, &["count"]), 0, "4\n");
+    says(&run(&dir, &["count", "mil"]), 0, "3\n");
+    std::thread::sleep(Duration::from_millis(1100));
+    says(&run(&dir, &["count"]), 0, "3\n");
+    for (prefix, n) in [("", 3), ("mil", 2), ("milks", 1), ("milkshakes", 0), ("Milk", 0), ("e", 1), ("ilk", 0)] {
+        says(&run(&dir, &["count", prefix]), 0, format!("{n}\n"));
+    }
+    // Byte for byte, also in the middle of a letter, and longer than any key.
+    says(&load(&dir, "put é 1\nput è 2\n".as_bytes()), 0, oks(8..=9));
+    for (prefix, n) in [(&b"\xc3"[..], 2), ("é".as_bytes(), 1), (b"\xff", 0), (&[b'k'; 5000], 0)] {
+        says(&run(&dir, &[OsStr::new("count"), OsStr::from_bytes(prefix)]), 0, format!("{n}\n"));
+    }
 }
