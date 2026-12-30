@@ -25,7 +25,7 @@ An AI played the user and answered.
 * **N** counts the writes from 1 on, as in an ordinary store. A write that got `retry` may have a number too.
 * A write that got `retry` has happened before that answer or it never will. So it can't undo a later one. Only if the connection broke without an answer, the write may still come a moment later.
 * A line without a line break at the end of a connection isn't carried out, unlike in `load`, because it may have been cut. A client may close its side for sending and still gets all its answers.
-* An answer takes at most about 5 seconds, and then it is `retry`. After a node died, the others have a new leader after 1 to 3 seconds.
+* An answer takes at most about 6 seconds, and then it is `retry`. If nodes were stopped and go on, it was up to 7. After a node died, the others have a new leader after 1 to 3 seconds.
 * A node takes 1000 clients at once. More are turned away, but the other nodes always get in. Of each client at most 1000 lines or 1 MB are on their way; it isn't read any further before some of them are answered.
 * If a node that starts with an empty folder can't ask all the others, and those that it asks don't remember it but hold data, it says on stderr that this is safe only if the folder was never used.
 * If a node finds that the others have lost writes that it knows as confirmed (because several folders were lost or replaced by older copies), it ends with exit code 3 and keeps its file. If the others have started a whole new group meanwhile, it ignores them and says so.
@@ -33,3 +33,12 @@ An AI played the user and answered.
 * If the file is deleted or replaced while the node runs, the node ends with exit code 3 at the next write.
 * Damage in the file is found when the node starts, and later when the damaged value is read.
 * On the machine where this was built, with three nodes on it: one write takes 1 to 2 milliseconds, 50 clients get 10,000 writes a second together, and a node with an empty folder fetches about 100 MB a second.
+
+## Known limits
+
+The review found these, and nothing was changed for them.
+
+* A write waits for the disk four times, twice on the node that decides and then twice on another one. If each wait takes 25 ms, that makes the tenth of a second that a write may take.
+* If each wait takes 250 ms or more on all nodes, the group finds too slowly who decides, or not at all. One slow node among fast ones does no harm.
+* A folder belongs to its list from the first start on. If the list had a typing mistake and nothing is stored yet, the folder has to be emptied before the next start. The message doesn't say that.
+* On many Linux systems the computer's own name leads to 127.0.1.1. A node with such a name in the list can't be reached by the others, so numbers like 192.168.1.10 are safer. The node only says that it waits for the others.
