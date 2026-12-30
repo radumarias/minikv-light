@@ -12,10 +12,13 @@ use std::path::Path;
 use std::process::ExitCode;
 use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
-const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load";
+const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch";
 
 /// The longest line for `load` that can be right, without its line break.
 const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + " ttl 1000000000".len();
+
+/// The most bytes that a `batch` may have, because it has to fit into memory.
+const MAX_BATCH: usize = 100_000_000;
 
 enum Stop {
     /// Typed wrong: exit code 2.
@@ -69,6 +72,7 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
             say_ok(n..=n)?;
         }
         [b"load"] => load(dir)?,
+        [b"batch"] => batch(dir)?,
         _ => return Err(Stop::Wrong(USAGE.into())),
     }
     Ok(0)
@@ -109,7 +113,7 @@ fn checked(change: Change) -> Result<Change, Stop> {
 }
 
 fn write(dir: &Path, change: Change) -> Result<(), Stop> {
-    let n = Writer::open(dir)?.change(&[change])?;
+    let n = Writer::open(dir)?.change([change])?;
     say_ok(n..=n)
 }
 
@@ -173,6 +177,20 @@ fn parse(line: &[u8]) -> Result<Line<'_>, String> {
     check(change).map(Line::Change)
 }
 
+/// Waits for more input, adds it to `buf` and says how much it was. 0 is the end.
+fn read_more(input: &mut impl Read, buf: &mut Vec<u8>) -> Result<usize, Stop> {
+    let old = buf.len();
+    buf.resize(old + (1 << 20), 0);
+    let n = loop {
+        match input.read(&mut buf[old..]) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            other => break other.map_err(|e| Stop::Trouble(format!("can't read the input: {e}")))?,
+        }
+    };
+    buf.truncate(old + n);
+    Ok(n)
+}
+
 /// Carries out the lines that are there, makes them safe together, says `ok` for
 /// each, and only then waits for more.
 fn load(dir: &Path) -> Result<(), Stop> {
@@ -182,15 +200,7 @@ fn load(dir: &Path) -> Result<(), Stop> {
     let mut buf = Vec::new(); // starts with the first line that isn't done
     loop {
         let old = buf.len();
-        buf.resize(old + (1 << 20), 0);
-        let n = loop {
-            match input.read(&mut buf[old..]) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                other => break other.map_err(|e| Stop::Trouble(format!("can't read the input: {e}")))?,
-            }
-        };
-        buf.truncate(old + n);
-        if n == 0 {
+        if read_more(&mut input, &mut buf)? == 0 {
             if !buf.is_empty() {
                 carry_out(&mut writer, &buf, &mut lines_done)?; // the last line has no line break
             }
@@ -231,8 +241,53 @@ fn write_all(writer: &mut Writer, changes: &mut Vec<Change>) -> Result<(), Stop>
     if changes.is_empty() {
         return Ok(());
     }
-    let n = writer.change(changes)?;
+    let n = writer.change(changes.iter().copied())?;
     say_ok(n + 1 - changes.len() as u64..=n)?;
     changes.clear();
     Ok(())
+}
+
+/// Checks each line as it comes, and carries all of them out when the input has ended.
+/// The store isn't touched before that.
+fn batch(dir: &Path) -> Result<(), Stop> {
+    let wrong = |what: String| Stop::Wrong(format!("{what}. Nothing of the batch was carried out"));
+    let mut input = io::stdin().lock();
+    let mut buf = Vec::new();
+    let (mut checked, mut lines_checked) = (0, 0);
+    loop {
+        let old = buf.len();
+        let ended = read_more(&mut input, &mut buf)? == 0;
+        let line_break = buf[old..].iter().rposition(|b| *b == b'\n');
+        let end = if ended { buf.len() } else { line_break.map_or(checked, |i| old + i + 1) };
+        for line in lines(&buf[checked..end]) {
+            lines_checked += 1;
+            parse_change(line).map_err(|e| wrong(format!("line {lines_checked}: {e}")))?;
+        }
+        checked = end;
+        if buf.len() - checked > MAX_LINE {
+            return Err(wrong(format!("line {}: it is too long", lines_checked + 1)));
+        }
+        if buf.len() > MAX_BATCH {
+            return Err(wrong(format!("the batch has more than {MAX_BATCH} bytes")));
+        }
+        if ended {
+            break;
+        }
+    }
+    let changes = lines(&buf).map(|line| parse_change(line).expect("each line was checked"));
+    let n = Writer::open(dir)?.change(changes)?;
+    say_ok(n..=n)
+}
+
+/// The last line may have a line break or not.
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let text = (!text.is_empty()).then(|| text.strip_suffix(b"\n").unwrap_or(text));
+    text.into_iter().flat_map(|t| t.split(|b| *b == b'\n'))
+}
+
+fn parse_change(line: &[u8]) -> Result<Change<'_>, String> {
+    match parse(line)? {
+        Line::Change(change) => Ok(change),
+        Line::Compact => Err("`compact` can't be part of a batch".into()),
+    }
 }

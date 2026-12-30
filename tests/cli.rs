@@ -31,7 +31,14 @@ fn says(out: &Output, code: i32, stdout: impl AsRef<[u8]>) {
 }
 
 fn load(dir: &Path, input: &[u8]) -> Output {
-    let mut child = spawn_load(dir);
+    feed(spawn(dir, "load"), input)
+}
+
+fn batch(dir: &Path, input: &[u8]) -> Output {
+    feed(spawn(dir, "batch"), input)
+}
+
+fn feed(mut child: Child, input: &[u8]) -> Output {
     let mut stdin = child.stdin.take().unwrap();
     std::thread::scope(|s| {
         s.spawn(move || drop(stdin.write_all(input)));
@@ -39,8 +46,8 @@ fn load(dir: &Path, input: &[u8]) -> Output {
     })
 }
 
-fn spawn_load(dir: &Path) -> Child {
-    minikv(dir).arg("load").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+fn spawn(dir: &Path, command: &str) -> Child {
+    minikv(dir).arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
 fn oks(numbers: std::ops::RangeInclusive<u64>) -> String {
@@ -75,7 +82,7 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 26] = [
+    let wrong: [&[&str]; 27] = [
         &[],
         &["put"],
         &["put", "a"],
@@ -101,6 +108,7 @@ fn typed_wrong() {
         &["get", &long_key],
         &["scan", "a"],
         &["compact", "a"],
+        &["batch", "a"],
         &["nonsense"],
     ];
     for args in wrong {
@@ -137,7 +145,7 @@ fn no_store_yet() {
 fn the_folder_is_a_file() {
     let (_top, path) = store();
     fs::write(&path, "mine").unwrap();
-    for args in [&["put", "a", "1"][..], &["get", "a"], &["scan"], &["compact"], &["load"]] {
+    for args in [&["put", "a", "1"][..], &["get", "a"], &["scan"], &["compact"], &["load"], &["batch"]] {
         says(&run(&path, args), 3, "");
     }
     assert_eq!(fs::read(&path).unwrap(), b"mine");
@@ -160,6 +168,8 @@ fn a_damaged_file_stops_every_command() {
             assert!(String::from_utf8_lossy(&out.stderr).contains("minikv.data is damaged"));
         }
         says(&load(&dir, b"put a 1\n"), 3, "");
+        says(&batch(&dir, b"put a 1\n"), 3, "");
+        says(&batch(&dir, b""), 3, "");
         assert_eq!(fs::read(dir.join(DATA)).unwrap(), bad);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
@@ -267,7 +277,7 @@ fn an_old_store_keeps_working() {
 #[test]
 fn load_says_ok_before_it_waits_and_lets_others_in() {
     let (_top, dir) = store();
-    let mut child = spawn_load(&dir);
+    let mut child = spawn(&dir, "load");
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut answer = |input: &str| {
@@ -369,7 +379,7 @@ fn killed_while_it_loads() {
     let (_top, dir) = store();
     let mut done = 0;
     for round in 0..40u64 {
-        let mut child = spawn_load(&dir);
+        let mut child = spawn(&dir, "load");
         let mut stdin = child.stdin.take().unwrap();
         let writer = std::thread::spawn(move || {
             for i in done + 1.. {
@@ -429,4 +439,143 @@ fn compact_keeps_who_may_read_the_file() {
     fs::set_permissions(dir.join(DATA), fs::Permissions::from_mode(0o600)).unwrap();
     says(&run(&dir, &["compact"]), 0, "ok 1\n");
     assert_eq!(fs::metadata(dir.join(DATA)).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_batch() {
+    let (_top, dir) = store();
+    says(&batch(&dir, b"put old:7 anna\nput x 1"), 0, "ok 2\n");
+    says(&batch(&dir, b"del old:7\nput new:7 anna\n"), 0, "ok 4\n");
+    says(&run(&dir, &["scan"]), 0, "new:7\tanna\nx\t1\n");
+    // In their order, with and without a time.
+    says(
+        &batch(&dir, b"put a 1\nput a 2\ndel x\nput x  3 \nput b 1\ndel b\nput c 5 ttl 1000\nput d 5 ttl 5s"),
+        0,
+        "ok 12\n",
+    );
+    says(&run(&dir, &["scan"]), 0, "a\t2\nc\t5\nd\t5 ttl 5s\nnew:7\tanna\nx\t 3 \n");
+    says(&run(&dir, &["del", "a"]), 0, "ok 13\n");
+}
+
+#[test]
+fn an_empty_batch() {
+    let (_top, dir) = store();
+    says(&batch(&dir, b""), 0, "ok 0\n");
+    run(&dir, &["put", "a", "1"]);
+    let before = fs::read(dir.join(DATA)).unwrap();
+    says(&batch(&dir, b""), 0, "ok 1\n");
+    assert_eq!(fs::read(dir.join(DATA)).unwrap(), before);
+}
+
+#[test]
+fn a_wrong_line_stops_the_whole_batch() {
+    let long = [&b"put a "[..], &vec![b'v'; 1_000_001]].concat();
+    let longer = [&b"put a "[..], &vec![b'v'; 5_000_000]].concat();
+    let wrong: [&[u8]; 10] =
+        [b"", b"compact", b"put a", b"del ", b"del a b", b"get a", b"put a b ttl 0", b"put  a", &long, &longer];
+    for line in wrong {
+        let (_top, dir) = store();
+        for (input, number) in [
+            ([b"put x 1\nput y 2\n", line, b"\nput z 3\n"].concat(), 3),
+            ([b"put x 1\n", line, b"\n"].concat(), 2),
+            ([line, b"\ncompact\n"].concat(), 1),
+        ] {
+            let out = batch(&dir, &input);
+            says(&out, 2, "");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("line {number}:")));
+            assert!(!dir.exists());
+        }
+        run(&dir, &["put", "a", "1"]);
+        let before = fs::read(dir.join(DATA)).unwrap();
+        says(&batch(&dir, &[b"del a\n", line, b"\n"].concat()), 2, "");
+        assert_eq!(fs::read(dir.join(DATA)).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_big_batch() {
+    let (_top, dir) = store();
+    let lines: String = (0..500_000).map(|i| format!("put k{i:06} {i}\n")).collect();
+    says(&batch(&dir, lines.as_bytes()), 0, "ok 500000\n");
+    let long = [b"put ", &[b'k'; 1024][..], b" ", &vec![b'v'; 1_000_000], b" ttl 1000000000"].concat();
+    says(&batch(&dir, &[&long[..], b"\ndel k000000\n", &long].concat()), 0, "ok 500003\n");
+    let out = run(&dir, &["scan"]);
+    assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 500_000);
+
+    // 100,000,000 bytes are allowed, and not one more.
+    let (_top, dir) = store();
+    let mut lines = [&b"put k "[..], &vec![b'v'; 999_993], b"\n"].concat().repeat(100);
+    lines.push(b'\n');
+    let out = batch(&dir, &lines);
+    says(&out, 2, "");
+    assert!(!dir.exists());
+    lines.pop();
+    says(&batch(&dir, &lines), 0, "ok 100\n");
+}
+
+#[test]
+fn others_can_work_until_the_batch_is_there() {
+    let (_top, dir) = store();
+    let mut child = spawn(&dir, "batch");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"put a batch\nput b batch\n").unwrap();
+    says(&run(&dir, &["put", "a", "1"]), 0, "ok 1\n");
+    says(&run(&dir, &["scan"]), 0, "a\t1\n");
+    says(&run(&dir, &["compact"]), 0, "ok 1\n");
+    drop(stdin);
+    says(&child.wait_with_output().unwrap(), 0, "ok 3\n");
+    says(&run(&dir, &["scan"]), 0, "a\tbatch\nb\tbatch\n");
+
+    // A wrong line is told at once, not only when the input has ended.
+    let mut child = spawn(&dir, "batch");
+    child.stdin.as_mut().unwrap().write_all(b"put a 1\nnonsense\n").unwrap();
+    let stdin = child.stdin.take();
+    says(&child.wait_with_output().unwrap(), 2, "");
+    drop(stdin);
+}
+
+/// Each batch moves all keys from one list to the other. Some are killed. Whoever
+/// looks meanwhile finds one list, whole.
+#[test]
+fn nobody_finds_half_a_batch() {
+    let (_top, dir) = store();
+    let list = |name: char, round: usize| -> String {
+        (0..1000).map(|i| format!("{name}{i:03}\t{round} {}\n", "v".repeat(900))).collect()
+    };
+    let input = |round: usize| -> String {
+        let (from, to) = if round.is_multiple_of(2) { ('b', 'a') } else { ('a', 'b') };
+        let lines = list(to, round).lines().map(|l| format!("put {}\n", l.replacen('\t', " ", 1))).collect::<String>();
+        (0..1000).map(|i| format!("del {from}{i:03}\n")).collect::<String>() + &lines
+    };
+    let mut round = 0;
+    says(&batch(&dir, input(round).as_bytes()), 0, "ok 2000\n");
+    let (mut there, mut not_there) = (0, 0);
+    for i in 0..60u64 {
+        let next = round + 1;
+        let mut child = spawn(&dir, "batch");
+        child.stdin.take().unwrap().write_all(input(next).as_bytes()).unwrap();
+        if i % 3 > 0 {
+            std::thread::sleep(Duration::from_micros(i * 211 % 12_000));
+            child.kill().unwrap();
+        }
+        let is_list = |round: usize| list(if round.is_multiple_of(2) { 'a' } else { 'b' }, round);
+        let scan = run(&dir, &["scan"]);
+        assert!(scan.status.success());
+        assert!(scan.stdout == is_list(round).as_bytes() || scan.stdout == is_list(next).as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let scan = run(&dir, &["scan"]);
+        if scan.stdout == is_list(next).as_bytes() {
+            round = next;
+            there += 1;
+        } else {
+            assert!(scan.stdout == is_list(round).as_bytes());
+            assert!(out.stdout.is_empty() && !out.status.success());
+            not_there += 1;
+        }
+        says(&run(&dir, &["del", "x"]), 0, format!("ok {}\n", 2000 * (round as u64 + 1) + i + 1));
+        if i % 4 == 0 {
+            assert!(run(&dir, &["compact"]).status.success());
+        }
+    }
+    assert!(there >= 20 && not_there > 0, "{there} {not_there}");
 }

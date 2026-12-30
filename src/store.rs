@@ -308,7 +308,7 @@ impl Data {
         disk::sync(&self.file)
     }
 
-    fn append(&mut self, changes: &[Change], path: &Path) -> Result<()> {
+    fn append<'a>(&mut self, changes: impl IntoIterator<Item = Change<'a>>, path: &Path) -> Result<()> {
         if self.cut {
             self.write_slot(self.newer).doing("write", path)?;
             self.cut = false;
@@ -316,15 +316,21 @@ impl Data {
         let older = 1 - self.newer;
         let end = self.head.end;
         let mut sum = self.head.sum;
+        let mut n = self.head.n;
         let mut bytes = Vec::new();
         let now = clock::now();
         for change in changes {
-            let record = match *change {
+            n += 1;
+            let record = match change {
                 Change::Put(key, value) => Record::put(key, value, NEVER),
                 Change::PutFor(key, value, seconds) => Record::put(key, value, now + seconds * 1000),
                 Change::Del(key) => Record { kind: DEL, key, value: &[], end: NEVER },
             };
             encode(&mut bytes, &mut sum, record);
+        }
+        if bytes.is_empty() {
+            // The last write may be from another one that was killed before it was safe.
+            return disk::sync(&self.file).doing("write", path);
         }
         encode(&mut bytes, &mut sum, Record { kind: COMMIT, key: &[], value: &self.slots[older], end: NEVER });
 
@@ -340,9 +346,9 @@ impl Data {
             let _ = disk::set_len(&self.file, end);
             return Err(e).doing("write, nothing was changed in", path);
         }
-        self.head = Head { n: self.head.n + changes.len() as u64, end: end + bytes.len() as u64, sum };
+        self.head = Head { n, end: end + bytes.len() as u64, sum };
         self.newer = older;
-        self.write_slot(older).doing("finish the write, it may be there or not, in", path)
+        self.write_slot(older).doing("finish the write, so either all of it is there or nothing, in", path)
     }
 }
 
@@ -472,8 +478,8 @@ impl Writer {
         Ok(w)
     }
 
-    /// Carries out the changes, all or none, and returns the number of the last one.
-    pub fn change(&mut self, changes: &[Change]) -> Result<u64> {
+    /// Carries out the changes, all or none, and returns the number of the last write.
+    pub fn change<'a>(&mut self, changes: impl IntoIterator<Item = Change<'a>>) -> Result<u64> {
         let folder = self.lock()?;
         let path = self.path.clone();
         let data = self.current(&folder)?;

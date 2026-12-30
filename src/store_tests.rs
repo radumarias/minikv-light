@@ -47,7 +47,7 @@ fn changes(ops: &[Op]) -> Vec<Change<'_>> {
 
 fn carry_out(w: &mut Writer, step: &Task) -> Result<u64> {
     match step {
-        Task::Write(ops) => w.change(&changes(ops)),
+        Task::Write(ops) => w.change(changes(ops)),
         Task::Compact => w.compact(),
     }
 }
@@ -216,7 +216,7 @@ fn making_a_store_may_fail_at_every_step() {
         let steps = trace::steps().len();
         trace::start(None);
         assert_eq!(state(&dir).unwrap(), (0, BTreeMap::new()));
-        assert_eq!(Writer::open(&dir).unwrap().change(&[Change::Del(b"x")]).unwrap(), 1);
+        assert_eq!(Writer::open(&dir).unwrap().change([Change::Del(b"x")]).unwrap(), 1);
         if fail_at >= steps {
             result.unwrap();
             break;
@@ -226,15 +226,18 @@ fn making_a_store_may_fail_at_every_step() {
 }
 
 /// A store with two confirmed writes, and one with a compact before the last write.
+/// Always the same bytes: by chance, a changed byte of the newer slot can be what stood
+/// there before. That looks like a slot that was cut, and is read as such, rightly.
 fn small_stores() -> [TempDir; 2] {
+    clock::SET.set(Some(1_800_000_000_000));
     [false, true].map(|compact| {
         let dir = temp();
         let mut w = Writer::open(dir.path()).unwrap();
-        w.change(&[Change::Put(b"milk", b"2")]).unwrap();
-        w.change(&[Change::PutFor(b"bread", b"1", 9999), Change::Del(b"x"), Change::Put(b"milk", b"3")]).unwrap();
+        w.change([Change::Put(b"milk", b"2")]).unwrap();
+        w.change([Change::PutFor(b"bread", b"1", 9999), Change::Del(b"x"), Change::Put(b"milk", b"3")]).unwrap();
         if compact {
             w.compact().unwrap();
-            w.change(&[Change::Put(b"eggs", b"12")]).unwrap();
+            w.change([Change::Put(b"eggs", b"12")]).unwrap();
         }
         dir
     })
@@ -290,10 +293,10 @@ fn an_old_part_put_back_is_noticed() {
     let dir = temp();
     let path = dir.path().join(NAME);
     let mut w = Writer::open(dir.path()).unwrap();
-    w.change(&[Change::Put(b"a", b"1")]).unwrap();
+    w.change([Change::Put(b"a", b"1")]).unwrap();
     let old = fs::read(&path).unwrap();
     w.compact().unwrap();
-    w.change(&[Change::Put(b"a", b"2")]).unwrap();
+    w.change([Change::Put(b"a", b"2")]).unwrap();
     let mut mixed = fs::read(&path).unwrap();
     let log = LOG as usize;
     let len = (old.len() - log).min(mixed.len() - log);
@@ -315,7 +318,7 @@ fn compact_leaves_only_what_is_there() {
     let dir = temp();
     let mut w = Writer::open(dir.path()).unwrap();
     for i in 0..200u32 {
-        w.change(&[Change::Put(b"a", &[7; 1000]), Change::Put(&i.to_le_bytes(), b""), Change::Del(&i.to_le_bytes())])
+        w.change([Change::Put(b"a", &[7; 1000]), Change::Put(&i.to_le_bytes(), b""), Change::Del(&i.to_le_bytes())])
             .unwrap();
     }
     assert_eq!(w.compact().unwrap(), 600);
@@ -381,7 +384,7 @@ proptest! {
 fn a_writer_makes_the_name_safe() {
     let [dir, _] = small_stores();
     trace::start(None);
-    Writer::open(dir.path()).unwrap().change(&[Change::Del(b"a")]).unwrap();
+    Writer::open(dir.path()).unwrap().change([Change::Del(b"a")]).unwrap();
     let folder = fs::metadata(dir.path()).unwrap().ino();
     assert!(trace::steps().iter().any(|(inode, step)| *inode == folder && matches!(step, Step::Sync)));
 }
@@ -398,7 +401,7 @@ fn a_key_ends_on_time() {
     };
     at(0);
     let mut w = Writer::open(dir.path()).unwrap();
-    w.change(&[Change::Put(b"a", b"old"), Change::PutFor(b"a", b"new", 10), Change::PutFor(b"b", b"", MAX_SECONDS)])
+    w.change([Change::Put(b"a", b"old"), Change::PutFor(b"a", b"new", 10), Change::PutFor(b"b", b"", MAX_SECONDS)])
         .unwrap();
     at(9_999);
     assert_eq!(found(b"a").unwrap(), "new");
@@ -421,10 +424,22 @@ fn a_key_ends_on_time() {
     assert_eq!(found(b"b"), None);
 
     // The last `put` decides, with or without an end.
-    w.change(&[Change::PutFor(b"c", b"1", 1), Change::Put(b"c", b"2"), Change::PutFor(b"d", b"1", 1)]).unwrap();
-    w.change(&[Change::PutFor(b"d", b"2", 3)]).unwrap();
+    w.change([Change::PutFor(b"c", b"1", 1), Change::Put(b"c", b"2"), Change::PutFor(b"d", b"1", 1)]).unwrap();
+    w.change([Change::PutFor(b"d", b"2", 3)]).unwrap();
     at(MAX_SECONDS * 1000 + 2_999);
     assert_eq!((found(b"c").unwrap(), found(b"d").unwrap()), ("2".into(), "2".into()));
     at(MAX_SECONDS * 1000 + 3_000);
     assert_eq!((found(b"c").unwrap(), found(b"d")), ("2".into(), None));
+}
+
+#[test]
+fn no_change_writes_nothing_but_is_safe() {
+    let [dir, _] = small_stores();
+    let before = fs::read(dir.path().join(NAME)).unwrap();
+    let mut w = Writer::open(dir.path()).unwrap();
+    trace::start(None);
+    assert_eq!(w.change([]).unwrap(), 4);
+    let file = fs::metadata(dir.path().join(NAME)).unwrap().ino();
+    assert!(matches!(trace::steps()[..], [(inode, Step::Sync)] if inode == file));
+    assert!(fs::read(dir.path().join(NAME)).unwrap() == before);
 }
