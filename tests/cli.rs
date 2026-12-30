@@ -75,13 +75,25 @@ fn the_commands() {
 fn typed_wrong() {
     let (_top, dir) = store();
     let (long_key, key) = ("k".repeat(1025), "k".repeat(1024));
-    let wrong: [&[&str]; 14] = [
+    let wrong: [&[&str]; 26] = [
         &[],
         &["put"],
         &["put", "a"],
         &["put", "a", "b", "c"],
         &["put", "", "b"],
         &["put", &long_key, "b"],
+        &["put", "a", "ttl", "5"],
+        &["put", "a", "b", "ttl"],
+        &["put", "a", "b", "TTL", "5"],
+        &["put", "a", "b", "ttl", ""],
+        &["put", "a", "b", "ttl", "0"],
+        &["put", "a", "b", "ttl", "+5"],
+        &["put", "a", "b", "ttl", "-5"],
+        &["put", "a", "b", "ttl", "1.5"],
+        &["put", "a", "b", "ttl", "5 "],
+        &["put", "a", "b", "ttl", "1000000001"],
+        &["put", "a", "b", "ttl", "18446744073709551617"],
+        &["put", "a", "b", "ttl", "5", "5"],
         &["del"],
         &["del", ""],
         &["del", "a", "b"],
@@ -170,7 +182,8 @@ fn load_lines() {
 #[test]
 fn load_stops_at_a_wrong_line() {
     let long = |k: usize, v: usize| [b"put ", &vec![b'k'; k][..], b" ", &vec![b'v'; v][..]].concat();
-    let wrong: [&[u8]; 15] = [
+    let long_ttl = |zeros: usize| [&long(1024, 1_000_000)[..], b" ttl ", &vec![b'0'; zeros], b"1000000000"].concat();
+    let wrong: [&[u8]; 20] = [
         b"",
         b"put",
         b"put a",
@@ -183,6 +196,11 @@ fn load_stops_at_a_wrong_line() {
         b" put a b",
         b"get a",
         b"PUT a b",
+        b"put a b ttl 0",
+        b"put a b ttl 1000000001",
+        b"put a b ttl 99999999999999999999999999",
+        &[&long(1, 1_000_001)[..], b" ttl 5"].concat(),
+        &long_ttl(1),
         &long(1025, 1),
         &long(1, 1_000_001),
         &long(1, 5_000_000),
@@ -197,6 +215,53 @@ fn load_stops_at_a_wrong_line() {
     let (_top, dir) = store();
     says(&load(&dir, &long(1024, 1_000_000)), 0, "ok 1\n");
     assert_eq!(run(&dir, &["get", &"k".repeat(1024)]).stdout.len(), 1_000_001);
+    says(&load(&dir, &long_ttl(0)), 0, "ok 2\n");
+    assert_eq!(run(&dir, &["get", &"k".repeat(1024)]).stdout.len(), 1_000_001);
+}
+
+#[test]
+fn load_lines_with_a_time() {
+    let (_top, dir) = store();
+    // Only the first four have one.
+    let lines = "put a 1  2 ttl 1000\nput b  ttl 007\nput c x ttl 5 ttl 1000\nput d ttl ttl 1000000000\n\
+        put e ttl 1\nput f x ttl 1 \nput g x ttl  1\nput h x ttl +1\nput i x ttl 1s\nput j x\tttl 1\nput k xttl 1";
+    says(&load(&dir, lines.as_bytes()), 0, oks(1..=11));
+    let scan = "a\t1  2\nb\t\nc\tx ttl 5\nd\tttl\n\
+        e\tttl 1\nf\tx ttl 1 \ng\tx ttl  1\nh\tx ttl +1\ni\tx ttl 1s\nj\tx\tttl 1\nk\txttl 1\n";
+    says(&run(&dir, &["scan"]), 0, scan);
+}
+
+#[test]
+fn keys_end_by_themselves() {
+    let (_top, dir) = store();
+    says(&run(&dir, &["put", "session", "old"]), 0, "ok 1\n");
+    says(&run(&dir, &["put", "session", "anna", "ttl", "3"]), 0, "ok 2\n");
+    says(&load(&dir, b"put a 1 ttl 3\nput b 2 ttl 1000\nput c 3 ttl 1\nput c 4"), 0, oks(3..=6));
+    says(&run(&dir, &["get", "session"]), 0, "anna\n");
+    says(&run(&dir, &["compact"]), 0, "ok 6\n");
+    says(&run(&dir, &["scan"]), 0, "a\t1\nb\t2\nc\t4\nsession\tanna\n");
+    std::thread::sleep(Duration::from_millis(3100));
+    says(&run(&dir, &["get", "session"]), 1, "");
+    says(&run(&dir, &["scan"]), 0, "b\t2\nc\t4\n");
+    says(&run(&dir, &["compact"]), 0, "ok 6\n");
+    let bytes = fs::read(dir.join(DATA)).unwrap();
+    assert!(!bytes.windows(4).any(|w| w == b"anna"));
+    says(&run(&dir, &["del", "session"]), 0, "ok 7\n");
+}
+
+/// `first-version.data` was written by the program as it was before keys could end.
+#[test]
+fn an_old_store_keeps_working() {
+    let (_top, dir) = store();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(DATA), include_bytes!("data/first-version.data")).unwrap();
+    let old = "bread\t3\neggs\t12\nlogin\tanna ttl 5\nmilk\t2\nold\ttext ttl 5x\n";
+    says(&run(&dir, &["scan"]), 0, old);
+    says(&run(&dir, &["get", "login"]), 0, "anna ttl 5\n");
+    says(&run(&dir, &["put", "zoo", "1", "ttl", "1000"]), 0, "ok 9\n");
+    says(&run(&dir, &["scan"]), 0, format!("{old}zoo\t1\n"));
+    says(&run(&dir, &["compact"]), 0, "ok 9\n");
+    says(&run(&dir, &["scan"]), 0, format!("{old}zoo\t1\n"));
 }
 
 #[test]

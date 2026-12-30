@@ -1,5 +1,6 @@
 //! `minikv <dir> <command>`: keeps keys and values on disk. See INTERFACE.md.
 
+mod clock;
 mod crc;
 mod disk;
 mod store;
@@ -9,12 +10,12 @@ use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
-use store::{Change, Trouble, Writer, MAX_KEY, MAX_VALUE};
+use store::{Change, Trouble, Writer, MAX_KEY, MAX_SECONDS, MAX_VALUE};
 
-const USAGE: &str = "usage: minikv <dir> put K V | del K | get K | scan | compact | load";
+const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load";
 
 /// The longest line for `load` that can be right, without its line break.
-const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE;
+const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + " ttl 1000000000".len();
 
 enum Stop {
     /// Typed wrong: exit code 2.
@@ -51,6 +52,10 @@ fn run(args: &[OsString]) -> Result<u8, Stop> {
     };
     match command {
         [b"put", key, value] => write(dir, checked(Change::Put(key, value))?)?,
+        [b"put", key, value, b"ttl", seconds] => {
+            let seconds = check_seconds(seconds).map_err(Stop::Wrong)?;
+            write(dir, checked(Change::PutFor(key, value, seconds))?)?
+        }
         [b"del", key] => write(dir, checked(Change::Del(key))?)?,
         [b"get", key] => {
             check_key(key).map_err(Stop::Wrong)?;
@@ -77,11 +82,22 @@ fn check_key(key: &[u8]) -> Result<(), String> {
     }
 }
 
+fn check_seconds(digits: &[u8]) -> Result<u64, String> {
+    let number = std::str::from_utf8(digits).ok().filter(|_| is_digits(digits)).and_then(|d| d.parse().ok());
+    number
+        .filter(|n| (1..=MAX_SECONDS).contains(n))
+        .ok_or_else(|| format!("the seconds behind ttl have to be a whole number from 1 to {MAX_SECONDS}"))
+}
+
+fn is_digits(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(u8::is_ascii_digit)
+}
+
 fn check(change: Change) -> Result<Change, String> {
-    let (Change::Put(key, _) | Change::Del(key)) = change;
+    let (Change::Put(key, _) | Change::PutFor(key, ..) | Change::Del(key)) = change;
     check_key(key)?;
     match change {
-        Change::Put(_, v) if v.len() > MAX_VALUE => {
+        Change::Put(_, v) | Change::PutFor(_, v, _) if v.len() > MAX_VALUE => {
             Err(format!("the value has {} bytes, but at most {MAX_VALUE} are allowed", v.len()))
         }
         _ => Ok(change),
@@ -125,20 +141,34 @@ enum Line<'a> {
     Compact,
 }
 
+/// Takes `V ttl SECONDS` apart. None if this is all value.
+fn split_ttl(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let space = text.iter().rposition(|b| *b == b' ')?;
+    let value = text[..space].strip_suffix(b" ttl")?;
+    is_digits(&text[space + 1..]).then_some((value, &text[space + 1..]))
+}
+
 fn parse(line: &[u8]) -> Result<Line<'_>, String> {
+    if line.len() > MAX_LINE {
+        return Err("it is too long".into());
+    }
     if line == b"compact" {
         return Ok(Line::Compact);
     }
     let change = if let Some(rest) = line.strip_prefix(b"put ") {
         let space = rest.iter().position(|b| *b == b' ').ok_or("there is no space behind the key")?;
-        Change::Put(&rest[..space], &rest[space + 1..])
+        let (key, value) = (&rest[..space], &rest[space + 1..]);
+        match split_ttl(value) {
+            Some((value, seconds)) => Change::PutFor(key, value, check_seconds(seconds)?),
+            None => Change::Put(key, value),
+        }
     } else if let Some(key) = line.strip_prefix(b"del ") {
         if key.contains(&b' ') {
             return Err("there is a space in the key".into());
         }
         Change::Del(key)
     } else {
-        return Err("it isn't `put K V`, `del K` or `compact`".into());
+        return Err("it isn't `put K V`, `put K V ttl SECONDS`, `del K` or `compact`".into());
     };
     check(change).map(Line::Change)
 }

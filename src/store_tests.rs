@@ -10,6 +10,7 @@ type State = (u64, BTreeMap<Vec<u8>, Vec<u8>>);
 #[derive(Clone, Debug)]
 enum Op {
     Put(Vec<u8>, Vec<u8>),
+    PutFor(Vec<u8>, Vec<u8>, u64),
     Del(Vec<u8>),
 }
 
@@ -38,6 +39,7 @@ fn changes(ops: &[Op]) -> Vec<Change<'_>> {
     ops.iter()
         .map(|op| match op {
             Op::Put(k, v) => Change::Put(k, v),
+            Op::PutFor(k, v, seconds) => Change::PutFor(k, v, *seconds),
             Op::Del(k) => Change::Del(k),
         })
         .collect()
@@ -56,7 +58,7 @@ fn expected(before: &State, step: &Task) -> State {
         for op in ops {
             n += 1;
             match op {
-                Op::Put(k, v) => drop(all.insert(k.clone(), v.clone())),
+                Op::Put(k, v) | Op::PutFor(k, v, _) => drop(all.insert(k.clone(), v.clone())),
                 Op::Del(k) => drop(all.remove(k)),
             }
         }
@@ -74,7 +76,11 @@ fn random_task(rng: &mut StdRng) -> Task {
             return Op::Del(key);
         }
         let len = if rng.random_ratio(1, 10) { rng.random_range(0..9000) } else { rng.random_range(0..20) };
-        Op::Put(key, (0..len).map(|_| rng.random()).collect())
+        let value = (0..len).map(|_| rng.random()).collect();
+        if rng.random_ratio(1, 3) {
+            return Op::PutFor(key, value, MAX_SECONDS);
+        }
+        Op::Put(key, value)
     });
     Task::Write(ops.collect())
 }
@@ -225,7 +231,7 @@ fn small_stores() -> [TempDir; 2] {
         let dir = temp();
         let mut w = Writer::open(dir.path()).unwrap();
         w.change(&[Change::Put(b"milk", b"2")]).unwrap();
-        w.change(&[Change::Put(b"bread", b"1"), Change::Del(b"x"), Change::Put(b"milk", b"3")]).unwrap();
+        w.change(&[Change::PutFor(b"bread", b"1", 9999), Change::Del(b"x"), Change::Put(b"milk", b"3")]).unwrap();
         if compact {
             w.compact().unwrap();
             w.change(&[Change::Put(b"eggs", b"12")]).unwrap();
@@ -321,16 +327,20 @@ fn any_op() -> impl Strategy<Value = Op> {
     let key =
         prop_oneof![4 => prop::collection::vec(0u8..4, 1..3), 1 => prop::collection::vec(any::<u8>(), 1..=MAX_KEY)];
     let value = prop::collection::vec(any::<u8>(), 0..50);
-    prop_oneof![3 => (key.clone(), value).prop_map(|(k, v)| Op::Put(k, v)), 1 => key.prop_map(Op::Del)]
+    prop_oneof![
+        2 => (key.clone(), value.clone()).prop_map(|(k, v)| Op::Put(k, v)),
+        2 => (key.clone(), value, 1..9u64).prop_map(|(k, v, seconds)| Op::PutFor(k, v, seconds)),
+        1 => key.prop_map(Op::Del)
+    ]
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..Default::default() })]
 
-    /// Two writers take turns, and the store always holds what a plain map holds.
+    /// Two writers take turns while the time runs, and the store always holds what a plain map holds.
     #[test]
     fn like_a_map(steps in prop::collection::vec(
-        (any::<bool>(), prop_oneof![
+        (any::<bool>(), 0..4000u64, prop_oneof![
             6 => prop::collection::vec(any_op(), 1..6).prop_map(Task::Write),
             1 => Just(Task::Compact),
         ]), 1..15))
@@ -338,8 +348,23 @@ proptest! {
         let dir = temp();
         let mut writers = [Writer::open(dir.path()).unwrap(), Writer::open(dir.path()).unwrap()];
         let mut model = State::default();
-        for (second, step) in steps {
+        let mut ends = BTreeMap::new();
+        let mut now = 1_800_000_000_000;
+        for (second, wait, step) in steps {
+            now += wait;
+            clock::SET.set(Some(now));
+            for (key, _) in ends.extract_if(.., |_, end| *end <= now) {
+                model.1.remove(&key);
+            }
             model = expected(&model, &step);
+            if let Task::Write(ops) = &step {
+                for op in ops {
+                    match op {
+                        Op::PutFor(k, _, seconds) => drop(ends.insert(k.clone(), now + seconds * 1000)),
+                        Op::Put(k, _) | Op::Del(k) => drop(ends.remove(k)),
+                    }
+                }
+            }
             prop_assert_eq!(carry_out(&mut writers[second as usize], &step).unwrap(), model.0);
             prop_assert_eq!(&state(dir.path()).unwrap(), &model);
         }
@@ -359,4 +384,47 @@ fn a_writer_makes_the_name_safe() {
     Writer::open(dir.path()).unwrap().change(&[Change::Del(b"a")]).unwrap();
     let folder = fs::metadata(dir.path()).unwrap().ino();
     assert!(trace::steps().iter().any(|(inode, step)| *inode == folder && matches!(step, Step::Sync)));
+}
+
+#[test]
+fn a_key_ends_on_time() {
+    let dir = temp();
+    let start = 1_800_000_000_000;
+    let at = |ms: u64| clock::SET.set(Some(start + ms));
+    let found = |key: &[u8]| {
+        let found = get(dir.path(), key).unwrap();
+        assert_eq!(state(dir.path()).unwrap().1.get(key), found.as_ref());
+        found.map(|v| String::from_utf8(v).unwrap())
+    };
+    at(0);
+    let mut w = Writer::open(dir.path()).unwrap();
+    w.change(&[Change::Put(b"a", b"old"), Change::PutFor(b"a", b"new", 10), Change::PutFor(b"b", b"", MAX_SECONDS)])
+        .unwrap();
+    at(9_999);
+    assert_eq!(found(b"a").unwrap(), "new");
+    at(10_000);
+    assert_eq!(found(b"a"), None);
+    assert_eq!(state(dir.path()).unwrap().0, 3);
+    // The clock is set back: the last value may come back, but never an older one.
+    at(5_000);
+    assert_eq!(found(b"a").unwrap(), "new");
+    at(10_000);
+    assert_eq!(w.compact().unwrap(), 3);
+    at(5_000);
+    assert_eq!(found(b"a"), None);
+    assert_eq!(fs::metadata(dir.path().join(NAME)).unwrap().len(), LOG + (FRONT + 1 + END + SUM) as u64);
+
+    // `compact` doesn't move the end.
+    at(MAX_SECONDS * 1000 - 1);
+    assert_eq!(found(b"b").unwrap(), "");
+    at(MAX_SECONDS * 1000);
+    assert_eq!(found(b"b"), None);
+
+    // The last `put` decides, with or without an end.
+    w.change(&[Change::PutFor(b"c", b"1", 1), Change::Put(b"c", b"2"), Change::PutFor(b"d", b"1", 1)]).unwrap();
+    w.change(&[Change::PutFor(b"d", b"2", 3)]).unwrap();
+    at(MAX_SECONDS * 1000 + 2_999);
+    assert_eq!((found(b"c").unwrap(), found(b"d").unwrap()), ("2".into(), "2".into()));
+    at(MAX_SECONDS * 1000 + 3_000);
+    assert_eq!((found(b"c").unwrap(), found(b"d")), ("2".into(), None));
 }

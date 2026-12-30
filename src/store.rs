@@ -6,6 +6,9 @@
 //! 8192  the log: records       a record: kind, key length, value length, key, value, sum
 //! ```
 //!
+//! In a record with an end, the value starts with the time of that end. When the end
+//! comes, nothing is written: whoever reads leaves the key out, and `compact` drops it.
+//!
 //! The sum of a record goes on from the sum of the one before it, so the last one
 //! stands for the whole log. A write takes two steps, each safe on the disk before
 //! the next begins:
@@ -23,6 +26,7 @@
 //! The lock is on the folder, because `compact` puts a new file in place of the old
 //! one. The system lets go of it when the program ends, however it ends.
 
+use crate::clock;
 use crate::crc;
 use crate::disk;
 use std::collections::BTreeMap;
@@ -34,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_KEY: usize = 1024;
 pub const MAX_VALUE: usize = 1_000_000;
+pub const MAX_SECONDS: u64 = 1_000_000_000;
 
 const NAME: &str = "minikv.data";
 /// A new file that hasn't got its name yet. It may be left over after a stop.
@@ -47,9 +52,15 @@ const LOG: u64 = 2 * BLOCK as u64;
 const PUT: u8 = 1;
 const DEL: u8 = 2;
 const COMMIT: u8 = 3;
+const PUT_UNTIL: u8 = 4;
 /// Kind and lengths in front of a record, and the sum behind it.
 const FRONT: usize = 7;
 const SUM: usize = 8;
+/// The time in front of the value in a `PUT_UNTIL`.
+const END: usize = 8;
+
+/// The end of a key that stays. Other ends are in milliseconds since 1970.
+const NEVER: u64 = u64::MAX;
 
 /// Trouble with the store, in words for the user.
 #[derive(Debug)]
@@ -70,6 +81,8 @@ impl<T> Doing<T> for io::Result<T> {
 #[derive(Clone, Copy, Debug)]
 pub enum Change<'a> {
     Put(&'a [u8], &'a [u8]),
+    /// The key ends by itself after so many seconds.
+    PutFor(&'a [u8], &'a [u8], u64),
     Del(&'a [u8]),
 }
 
@@ -104,6 +117,18 @@ struct Record<'a> {
     kind: u8,
     key: &'a [u8],
     value: &'a [u8],
+    /// `NEVER`, but for a `PUT_UNTIL`.
+    end: u64,
+}
+
+impl<'a> Record<'a> {
+    fn put(key: &'a [u8], value: &'a [u8], end: u64) -> Self {
+        Record { kind: if end == NEVER { PUT } else { PUT_UNTIL }, key, value, end }
+    }
+
+    fn is_put(&self) -> bool {
+        matches!(self.kind, PUT | PUT_UNTIL)
+    }
 }
 
 /// Where a record is, and the sum of the log before it.
@@ -115,10 +140,13 @@ struct Place {
 
 fn encode(out: &mut Vec<u8>, sum: &mut u64, r: Record) {
     let start = out.len();
+    let end = r.end.to_le_bytes();
+    let end = if r.kind == PUT_UNTIL { &end[..] } else { &[] };
     out.push(r.kind);
     out.extend_from_slice(&(r.key.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(r.value.len() as u32).to_le_bytes());
+    out.extend_from_slice(&((end.len() + r.value.len()) as u32).to_le_bytes());
     out.extend_from_slice(r.key);
+    out.extend_from_slice(end);
     out.extend_from_slice(r.value);
     *sum = crc::update(*sum, &out[start..]);
     out.extend_from_slice(&sum.to_le_bytes());
@@ -153,6 +181,7 @@ impl<'a> Walk<'a> {
         let value = u32::from_le_bytes(front[3..].try_into().unwrap()) as usize;
         let sizes_fit = match kind {
             PUT => (1..=MAX_KEY).contains(&key) && value <= MAX_VALUE,
+            PUT_UNTIL => (1..=MAX_KEY).contains(&key) && (END..=END + MAX_VALUE).contains(&value),
             DEL => (1..=MAX_KEY).contains(&key) && value == 0,
             COMMIT => key == 0 && value == SLOT,
             _ => false,
@@ -169,7 +198,13 @@ impl<'a> Walk<'a> {
             return Err(bad());
         }
         self.place = Place { at: at + size, before: sum };
-        Ok(Record { kind, key: &self.buf[..key], value: &self.buf[key..body] })
+        let (key, mut value) = self.buf[..body].split_at(key);
+        let mut end = NEVER;
+        if kind == PUT_UNTIL {
+            let (time, rest) = value.split_at(END);
+            (end, value) = (u64::from_le_bytes(time.try_into().unwrap()), rest);
+        }
+        Ok(Record { kind, key, value, end })
     }
 }
 
@@ -282,14 +317,16 @@ impl Data {
         let end = self.head.end;
         let mut sum = self.head.sum;
         let mut bytes = Vec::new();
+        let now = clock::now();
         for change in changes {
-            let (kind, key, value) = match *change {
-                Change::Put(key, value) => (PUT, key, value),
-                Change::Del(key) => (DEL, key, &[][..]),
+            let record = match *change {
+                Change::Put(key, value) => Record::put(key, value, NEVER),
+                Change::PutFor(key, value, seconds) => Record::put(key, value, now + seconds * 1000),
+                Change::Del(key) => Record { kind: DEL, key, value: &[], end: NEVER },
             };
-            encode(&mut bytes, &mut sum, Record { kind, key, value });
+            encode(&mut bytes, &mut sum, record);
         }
-        encode(&mut bytes, &mut sum, Record { kind: COMMIT, key: &[], value: &self.slots[older] });
+        encode(&mut bytes, &mut sum, Record { kind: COMMIT, key: &[], value: &self.slots[older], end: NEVER });
 
         let first_step = || {
             if self.file.metadata()?.len() != end {
@@ -352,31 +389,40 @@ pub fn get(dir: &Path, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut found = None;
     read(dir, |r, _| {
         if r.key == key {
-            found = (r.kind == PUT).then(|| r.value.to_vec());
+            found = r.is_put().then(|| (r.value.to_vec(), r.end));
         }
     })?;
-    Ok(found)
+    let now = clock::now(); // only here, because the check may have taken a while
+    Ok(found.filter(|(_, end)| *end > now).map(|(value, _)| value))
 }
 
-/// Keeps for each key where its value is.
-fn index(places: &mut BTreeMap<Vec<u8>, Place>, r: Record, place: Place) {
-    match r.kind {
-        PUT => drop(places.insert(r.key.to_vec(), place)),
-        DEL => drop(places.remove(r.key)),
-        _ => {}
-    }
+/// Where the value of each key is, and when the key ends.
+type Index = BTreeMap<Vec<u8>, (Place, u64)>;
+
+/// Goes through the whole log. What has ended by now is left out.
+fn index(open: impl FnOnce(&mut dyn FnMut(Record, Place)) -> Result<Option<Data>>) -> Result<(Option<Data>, Index)> {
+    let mut places = Index::new();
+    let data = open(&mut |r, place| {
+        if r.is_put() {
+            places.insert(r.key.to_vec(), (place, r.end));
+        } else if r.kind == DEL {
+            places.remove(r.key);
+        }
+    })?;
+    let now = clock::now();
+    places.retain(|_, (_, end)| *end > now);
+    Ok((data, places))
 }
 
 /// All keys and values at one moment.
 pub struct Scan {
     data: Option<Data>,
     path: PathBuf,
-    places: BTreeMap<Vec<u8>, Place>,
+    places: Index,
 }
 
 pub fn scan(dir: &Path) -> Result<Scan> {
-    let mut places = BTreeMap::new();
-    let data = read(dir, |r, place| index(&mut places, r, place))?;
+    let (data, places) = index(|each| read(dir, each))?;
     Ok(Scan { data, path: dir.join(NAME), places })
 }
 
@@ -386,12 +432,18 @@ impl Scan {
         &self,
         mut each: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.records(|r| each(r.key, r.value))
+    }
+
+    fn records<E: From<Trouble>>(
+        &self,
+        mut each: impl FnMut(Record) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let Some(data) = &self.data else { return Ok(()) };
-        for &place in self.places.values() {
+        for &(place, _) in self.places.values() {
             // Checked once more, because it is read once more.
             let mut walk = Walk::new(&data.file, &self.path, place, BLOCK)?;
-            let record = walk.next(data.head.end)?;
-            each(record.key, record.value)?;
+            each(walk.next(data.head.end)?)?;
         }
         Ok(())
     }
@@ -431,14 +483,13 @@ impl Writer {
 
     pub fn compact(&mut self) -> Result<u64> {
         let folder = self.lock()?;
-        let mut places = BTreeMap::new();
-        let data = Data::open(&self.dir, true, |r, place| index(&mut places, r, place))?;
+        let (data, places) = index(|each| Data::open(&self.dir, true, each))?;
         let data = data.ok_or_else(|| self.gone())?;
         self.settle(&folder)?;
         let n = data.head.n;
         let scan = Scan { data: Some(data), path: self.path.clone(), places };
         let old = scan.data.as_ref().map(|d| &d.file);
-        self.data = Some(self.replace(&folder, n, old, |write| scan.each(write))?);
+        self.data = Some(self.replace(&folder, n, old, |write| scan.records(write))?);
         Ok(n)
     }
 
@@ -518,8 +569,8 @@ impl Writer {
         let mut sum = crc::START;
         let mut at = 0;
         let mut bytes = vec![0; LOG as usize];
-        fill(&mut |key, value| {
-            encode(&mut bytes, &mut sum, Record { kind: PUT, key, value });
+        fill(&mut |record| {
+            encode(&mut bytes, &mut sum, record);
             if bytes.len() >= 1 << 20 {
                 disk::write_at(&file, &bytes, at).doing("write", path)?;
                 at += bytes.len() as u64;
@@ -536,9 +587,9 @@ impl Writer {
     }
 }
 
-/// Hands over the keys and values for a new file, one after the other.
-trait Fill: FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {}
-impl<F: FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>> Fill for F {}
+/// Hands over the records for a new file, one after the other.
+trait Fill: FnOnce(&mut dyn FnMut(Record) -> Result<()>) -> Result<()> {}
+impl<F: FnOnce(&mut dyn FnMut(Record) -> Result<()>) -> Result<()>> Fill for F {}
 
 /// Makes the names of the folder and of all folders above it safe, because some of
 /// them may be new. Those that can't be opened or synced aren't ours.
